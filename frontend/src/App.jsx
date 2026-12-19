@@ -1,0 +1,343 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Accuracy, Action, Orders, useCriticalAlert } from './Extras'
+import { Customer, Transcript } from './TicketChat'
+import Admin from './Admin'
+
+export const URG = { kritik: 'Kritik', yuksek: 'Yüksek', orta: 'Orta', dusuk: 'Düşük' }
+export const CAT = { odeme: 'Ödeme', iade: 'İade', kargo: 'Kargo', teknik: 'Teknik', hesap: 'Hesap', sikayet: 'Şikâyet', diger: 'Diğer' }
+const SEN = { ofkeli: 'Öfkeli', uzgun: 'Üzgün', notr: 'Nötr', memnun: 'Memnun' }
+
+export async function api(path, { json, file, method } = {}) {
+  const opt = { method: method || (json || file ? 'POST' : 'GET') }
+  if (json) { opt.body = JSON.stringify(json); opt.headers = { 'Content-Type': 'application/json' } }
+  if (file) { opt.body = new FormData(); opt.body.append('file', file, file.name) }
+  const r = await fetch('/api' + path, opt)
+  const data = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Girdiğin bilgileri kontrol et.')
+  return data
+}
+
+export function useOrigin() {
+  const [origin, setOrigin] = useState(location.origin)
+  useEffect(() => { api('/config').then(c => c.public && setOrigin(c.public)).catch(() => {}) }, [])
+  return origin
+}
+
+function Login({ onDone }) {
+  const [mode, setMode] = useState('login')
+  const [f, setF] = useState({ username: '', password: '', invite: '' })
+  const [err, setErr] = useState('')
+  const [needInvite, setNeedInvite] = useState(false)
+  useEffect(() => { api('/config').then(c => setNeedInvite(c.invite)).catch(() => {}) }, [])
+  const submit = async e => {
+    e.preventDefault()
+    try { await api('/' + mode, { json: f }); onDone() } catch (x) { setErr(x.message) }
+  }
+  return (
+    <form className="login" onSubmit={submit}>
+      <Bot size={96} />
+      <h1>V.E.T.R.I. <span>Desk</span></h1>
+      <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />
+      <input placeholder="Şifre (en az 6 karakter)" type="password" value={f.password} minLength={6} required onChange={e => setF({ ...f, password: e.target.value })} />
+      {needInvite && mode === 'register' && <input placeholder="Davet kodu" value={f.invite} required onChange={e => setF({ ...f, invite: e.target.value })} />}
+      {err && <p className="err">{err}</p>}
+      <button className="primary">{mode === 'login' ? 'Giriş yap' : 'Kayıt ol'}</button>
+      <button type="button" className="link" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr('') }}>
+        {mode === 'login' ? 'Hesabın yok mu? Kayıt ol' : 'Hesabın var mı? Giriş yap'}
+      </button>
+    </form>
+  )
+}
+
+export function Bot({ size = 64 }) {
+  return (
+    <svg className="bot" width={size} height={size} viewBox="0 0 100 100" aria-hidden="true">
+      <line x1="50" y1="8" x2="50" y2="24" stroke="currentColor" strokeWidth="3" />
+      <circle className="antenna" cx="50" cy="8" r="6" />
+      <rect x="14" y="24" width="72" height="62" rx="24" fill="#0d1b26" stroke="currentColor" strokeWidth="3" />
+      <g className="eyes"><rect x="32" y="44" width="11" height="20" rx="5.5" /><rect x="57" y="44" width="11" height="20" rx="5.5" /></g>
+    </svg>
+  )
+}
+
+function sla(t, now) {
+  if (t.status !== 'acik') return ['Çözüldü', 'done']
+  const s = t.due - now / 1000, a = Math.abs(s)
+  const txt = a >= 3600 ? `${Math.floor(a / 3600)} sa ${Math.floor(a % 3600 / 60)} dk` : `${Math.floor(a / 60)} dk`
+  return s < 0 ? [`${txt} gecikti`, 'late'] : [`${txt} kaldı`, '']
+}
+
+function Composer({ onCreated, onError }) {
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState('')
+  const rec = useRef(null)
+  const [recording, setRecording] = useState(false)
+  const add = t => setText(v => (v ? v + '\n' : '') + t)
+  const media = async (kind, file) => {
+    setBusy(kind === 'transcribe' ? 'Ses yazıya çevriliyor…' : 'Görsel okunuyor…')
+    try { add((await api('/' + kind, { file })).text) } catch (x) { onError(x.message) }
+    setBusy('')
+  }
+  const mic = async () => {
+    if (recording) return rec.current.stop()
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const r = new MediaRecorder(stream), parts = []
+      r.ondataavailable = e => parts.push(e.data)
+      r.onstop = () => {
+        stream.getTracks().forEach(t => t.stop())
+        setRecording(false)
+        const ext = r.mimeType.includes('mp4') ? 'mp4' : r.mimeType.includes('ogg') ? 'ogg' : 'webm'
+        media('transcribe', new File(parts, 'kayit.' + ext, { type: r.mimeType }))
+      }
+      r.start(); rec.current = r; setRecording(true)
+    } catch { onError('Mikrofona erişilemedi.') }
+  }
+  const send = async () => {
+    setBusy('V.E.T.R.I. analiz ediyor…')
+    try { const t = await api('/tickets', { json: { message: text } }); setText(''); onCreated(t) }
+    catch (x) { onError(x.message) }
+    setBusy('')
+  }
+  return (
+    <div className="composer">
+      <textarea value={text} onChange={e => setText(e.target.value)} placeholder="Müşteri mesajını yapıştır, söyle ya da ekran görüntüsü ekle" maxLength={8000} disabled={!!busy} />
+      <div className="row">
+        <button onClick={mic} disabled={!!busy} className={recording ? 'rec' : ''}>{recording ? 'Kaydı bitir' : 'Sesle gir'}</button>
+        <label className="btn">Ses dosyası
+          <input type="file" accept="audio/*" hidden disabled={!!busy || recording} onChange={e => { const f = e.target.files[0]; e.target.value = ''; f && media('transcribe', f) }} />
+        </label>
+        <label className="btn">Ekran görüntüsü
+          <input type="file" accept="image/png,image/jpeg,image/webp" hidden disabled={!!busy || recording} onChange={e => { const f = e.target.files[0]; e.target.value = ''; f && media('image', f) }} />
+        </label>
+        <span className="busy">{busy}</span>
+        <button className="primary" onClick={send} disabled={!!busy || recording || text.trim().length < 3}>Analiz et</button>
+      </div>
+    </div>
+  )
+}
+
+function Detail({ t, now, reload, onError, admin }) {
+  const [reply, setReply] = useState(t.reply || t.draft)
+  const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
+  const [time, cls] = sla(t, now)
+  return (
+    <div className="detail">
+      <div className="chips">
+        <b className={'chip u-' + t.urgency}>{URG[t.urgency]}</b>
+        <b className="chip">{CAT[t.category]}</b>
+        <b className="chip">{SEN[t.sentiment]}</b>
+        <b className={'chip ' + cls}>{time}</b>
+      </div>
+      <h2>#{t.id} {t.title}</h2>
+      <p className="muted">{t.summary}</p>
+      {t.chat_id && <Customer t={t} />}
+      <h3>Müşteri mesajı</h3>
+      <pre>{t.message}</pre>
+      {t.chat_id && <Transcript t={t} />}
+      <h3>{t.status === 'acik' ? 'Cevap taslağı' : 'Gönderilen cevap'}</h3>
+      {t.needs_human && t.status === 'acik' && <p className="warn">İnsan kontrolü gerekli: kurallarda yeterli dayanak yok veya güven düşük.</p>}
+      <textarea value={reply} onChange={e => setReply(e.target.value)} readOnly={t.status !== 'acik'} rows={7} />
+      <div className="conf"><span>Güven %{t.confidence}</span><i><u style={{ width: t.confidence + '%' }} /></i></div>
+      <div className="row">
+        {t.status === 'acik'
+          ? <button className="primary" disabled={!reply.trim()} onClick={() => act('/resolve', { json: { reply } })}>Onayla ve çöz</button>
+          : <button onClick={() => act('/reopen', { method: 'POST' })}>Yeniden aç</button>}
+        <button onClick={() => navigator.clipboard.writeText(reply)}>Kopyala</button>
+        {admin && <button className="danger" onClick={() => confirm('Ticket silinsin mi?') && act('', { method: 'DELETE' })}>Sil</button>}
+      </div>
+      <Action t={t} reload={reload} onError={onError} admin={admin} />
+      {t.sources.length > 0 && <>
+        <h3>Kaynaklar</h3>
+        {t.sources.map((s, i) => <details key={i}><summary>{s.doc}</summary><pre>{s.text}</pre></details>)}
+      </>}
+    </div>
+  )
+}
+
+function Bars({ title, data, labels }) {
+  const max = Math.max(1, ...Object.values(data))
+  return (
+    <div className="card">
+      <h3>{title}</h3>
+      {Object.entries(labels).map(([k, l]) => (
+        <div className="bar" key={k}>
+          <span>{l}</span><i><u className={'u-' + k} style={{ width: (data[k] || 0) / max * 100 + '%' }} /></i><b>{data[k] || 0}</b>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function Dashboard({ stats, onError }) {
+  const [report, setReport] = useState('')
+  const [busy, setBusy] = useState(false)
+  const make = async () => {
+    setBusy(true)
+    try { setReport((await api('/report', { method: 'POST' })).text) } catch (x) { onError(x.message) }
+    setBusy(false)
+  }
+  return (
+    <div className="dash">
+      <div className="kpis">
+        {[['Açık', stats.open], ['SLA aşıldı', stats.overdue], ['İnsan bekliyor', stats.needs_human], ['Çözülen', stats.resolved]].map(([l, v]) => (
+          <div className="card kpi" key={l}><b>{v}</b><span>{l}</span></div>
+        ))}
+      </div>
+      <div className="grid">
+        <Bars title="Aciliyet" data={stats.urgency} labels={URG} />
+        <Bars title="Kategori" data={stats.category} labels={CAT} />
+        <Bars title="Müşteri duygusu" data={stats.sentiment} labels={SEN} />
+      </div>
+      <div className="card">
+        <div className="row between"><h3>Haftalık rapor</h3><button onClick={make} disabled={busy}>{busy ? 'Yazılıyor…' : 'Rapor üret'}</button></div>
+        {report && <pre>{report}</pre>}
+      </div>
+      <Accuracy />
+    </div>
+  )
+}
+
+function Docs({ onError }) {
+  const [docs, setDocs] = useState([])
+  const load = useCallback(() => api('/docs').then(setDocs).catch(x => onError(x.message)), [onError])
+  useEffect(() => { load() }, [load])
+  const act = async (path, opt) => { try { await api(path, opt); load() } catch (x) { onError(x.message) } }
+  return (
+    <div className="docs">
+      <div className="row between">
+        <p className="muted">Cevap taslakları bu belgelere bakılarak yazılır.</p>
+        <label className="btn primary">Belge yükle (PDF, TXT, MD)
+          <input type="file" accept=".pdf,.txt,.md" hidden onChange={e => { const f = e.target.files[0]; e.target.value = ''; f && act('/docs', { file: f }) }} />
+        </label>
+      </div>
+      {docs.length === 0 && <p className="empty">Henüz belge yok. İade, kargo gibi işletme kurallarını yükle.</p>}
+      {docs.map(d => (
+        <details className="card" key={d.id}>
+          <summary>{d.name}</summary>
+          <pre>{d.content}</pre>
+          <button className="danger" onClick={() => confirm('Belge silinsin mi?') && act('/docs/' + d.id, { method: 'DELETE' })}>Sil</button>
+        </details>
+      ))}
+    </div>
+  )
+}
+
+function Mascot({ alert, onAlert }) {
+  const [open, setOpen] = useState(false)
+  const [q, setQ] = useState('')
+  const [log, setLog] = useState([])
+  const [busy, setBusy] = useState(false)
+  const ask = async text => {
+    if (!text.trim() || busy) return
+    setQ(''); setBusy(true); setLog(l => [...l, ['me', text]])
+    let out
+    try { out = (await api('/ask', { json: { question: text } })).text } catch (x) { out = x.message }
+    setLog(l => [...l, ['bot', out]]); setBusy(false)
+  }
+  return (
+    <div className={'mascot' + (alert ? ' alert' : '')}>
+      {alert && <button className="bubble" onClick={onAlert}>Kritik ticket: {alert.title}</button>}
+      {open && (
+        <div className="ask">
+          <div className="log">
+            {log.length === 0 && <button onClick={() => ask('Bugün en acil ne var?')}>Bugün en acil ne var?</button>}
+            {log.map(([who, t], i) => <p key={i} className={who}>{t}</p>)}
+            {busy && <p className="bot">Düşünüyorum…</p>}
+          </div>
+          <form onSubmit={e => { e.preventDefault(); ask(q) }}>
+            <input value={q} onChange={e => setQ(e.target.value)} placeholder="V.E.T.R.I.'ye sor" autoFocus />
+          </form>
+        </div>
+      )}
+      <button className="face" onClick={() => setOpen(!open)} aria-label="V.E.T.R.I. asistanı"><Bot /></button>
+    </div>
+  )
+}
+
+export default function App() {
+  const [me, setMe] = useState(undefined)
+  const [tab, setTab] = useState('tickets')
+  const [tickets, setTickets] = useState([])
+  const [stats, setStats] = useState(null)
+  const [sel, setSel] = useState(null)
+  const [search, setSearch] = useState('')
+  const [error, setError] = useState('')
+  const [now, setNow] = useState(Date.now())
+  const [copied, setCopied] = useState(false)
+  const origin = useOrigin()
+
+  const check = useCallback(() => api('/me').then(setMe).catch(() => setMe(null)), [])
+  const reload = useCallback(async () => {
+    try {
+      const [t, s] = await Promise.all([api('/tickets'), api('/stats')])
+      setTickets(t); setStats(s); setNow(Date.now())
+    } catch (x) { setError(x.message) }
+  }, [])
+  useEffect(() => { check() }, [check])
+  useEffect(() => {
+    if (!me) return
+    reload()
+    const id = setInterval(reload, 5000)
+    return () => clearInterval(id)
+  }, [me, reload])
+
+  const [alert, clearAlert] = useCriticalAlert(tickets, !!stats)
+
+  if (me === undefined) return null
+  if (!me) return <Login onDone={check} />
+
+  const admin = me.role === 'admin'
+  const s = search.toLocaleLowerCase('tr')
+  const shown = tickets.filter(t => !s || `${t.title} ${t.message} ${t.topic}`.toLocaleLowerCase('tr').includes(s))
+  const current = tickets.find(t => t.id === sel)
+  const logout = async () => { await api('/logout', { method: 'POST' }); setMe(null); setTickets([]); setStats(null); setSel(null); setTab('tickets') }
+  const seed = async () => { try { await api('/seed', { method: 'POST' }); reload() } catch (x) { setError(x.message) } }
+
+  return (
+    <div className="app">
+      <header>
+        <div className="brand">V.E.T.R.I. <span>Desk</span></div>
+        <nav>
+          {[['tickets', "Ticket'lar"], ['dash', 'Dashboard'], ...(admin ? [['orders', 'Siparişler'], ['docs', 'Kurallar'], ['admin', 'Yönetim']] : [])].map(([k, l]) => (
+            <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>
+          ))}
+        </nav>
+        <button onClick={() => navigator.clipboard.writeText(`${origin}/#/p/${me.portal}`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000) })}>{copied ? 'Kopyalandı' : 'Müşteri linkini kopyala'}</button>
+        <button onClick={logout}>Çıkış ({me.username})</button>
+      </header>
+      {error && <div className="toast" role="alert" onClick={() => setError('')}>{error}<b>×</b></div>}
+      {stats?.alarms.map(a => <div className="alarm" key={a.topic}>Toplu sorun alarmı: son 24 saatte {a.count} açık ticket — {a.topic}</div>)}
+      {tab === 'tickets' && (
+        <main className="split">
+          <section>
+            <Composer onError={setError} onCreated={t => { setSel(t.id); reload() }} />
+            <input className="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Ticket ara" />
+            {tickets.length === 0 && stats && <div className="empty">Henüz ticket yok.{admin && <><br /><button onClick={seed}>Örnek veriyle dene</button></>}</div>}
+            <ul className="list">
+              {shown.map(t => {
+                const [time, cls] = sla(t, now)
+                return (
+                  <li key={t.id}>
+                    <button className={`item u-${t.urgency}${t.id === sel ? ' on' : ''}${t.status !== 'acik' ? ' closed' : ''}`} onClick={() => setSel(t.id)}>
+                      <b>{t.title}</b>
+                      <span>{t.chat_id && 'Sohbet · '}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+          {current
+            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} />
+            : <div className="detail empty">Detay için bir ticket seç.</div>}
+        </main>
+      )}
+      {tab === 'dash' && stats && <Dashboard stats={stats} onError={setError} />}
+      {tab === 'docs' && <Docs onError={setError} />}
+      {tab === 'orders' && <Orders onError={setError} me={me} />}
+      {tab === 'admin' && <Admin me={me} onError={setError} />}
+      <Mascot alert={alert} onAlert={() => { setSel(alert.id); setTab('tickets'); clearAlert() }} />
+    </div>
+  )
+}

@@ -1,0 +1,56 @@
+# V.E.T.R.I. Desk: Ticket Yönetim Botu
+
+Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap taslağı yazar.
+
+## Çalıştırma
+1. [Python 3.10+](https://python.org) kur, [Groq anahtarı](https://console.groq.com/keys) al.
+2. Windows: `baslat.bat` çift tıkla. Mac/Linux: `.env.example` dosyasını `.env` yap, anahtarı yaz, `./baslat.sh`.
+3. http://127.0.0.1:8000 → Kayıt ol → "Örnek veriyle dene".
+4. Başka cihazdan erişim için: `internete-ac.bat` (ayrıntı `DEPLOY.md`).
+
+## Nasıl çalışır
+**Müşteri tarafı** (panelden "Müşteri linkini kopyala" ya da sitene `widget.js` balonu):
+1. Müşteri V.E.T.R.I. ile sohbet eder. Bot yalnızca Kurallar'daki belgelere ve (giriş yaptıysa) müşterinin kendi siparişlerine dayanarak cevaplar. Kaynağı olmayan cevap müşteriye gösterilmez.
+2. Bot bilmiyorsa, müşteri insan isterse ya da konu şikâyet / para / güvenlikse sohbet otomatik **ticket'a** döner.
+3. Müşteri sipariş numarası + e-postasıyla giriş yapabilir; böylece bot sipariş durumunu söyler, ticket'ta müşteri "Doğrulanmış" görünür.
+
+**Destek ekibi tarafı:**
+- Ticket'lar aciliyete ve SLA'ya göre sıralanır; sohbet geçmişi, müşteri ve sipariş yanındadır.
+- Cevap taslağı hazırdır (kaynaklı, güven skorlu); onaylayınca cevap müşterinin sohbetinde görünür.
+- Sipariş varsa iade / hediye çeki önerilir; yalnızca sen onaylayınca uygulama veritabanındaki siparişe işlenir (gerçek ödeme yapmaz).
+- Siparişler mağaza sisteminden **API** ile (`/api/v1/orders`) ya da **CSV** ile gelir (Siparişler → Mağaza entegrasyonu).
+- Aynı konuda 24 saatte 3+ açık ticket: toplu sorun alarmı. Kritik ticket gelince ses + maskot uyarısı.
+- **Ekip:** yönetici ve temsilci rolleri, denetim kaydı, müşteri verisini indirme / silme (KVKK).
+- Müşteri, sipariş no + e-postasıyla başka cihazdan girince önceki taleplerini "Taleplerim" listesinde görür.
+- Dashboard, haftalık rapor, 100 mesajlık doğruluk testi, sesle / ekran görüntüsüyle ticket, V.E.T.R.I. asistanı.
+
+**Güvenlik:** giriş denemeleri sınırlı, davet kodu (`INVITE_CODE`), HTTPS'te güvenli çerez, herkes yalnızca kendi verisini görür, müşteri yalnızca kendi siparişlerini görür.
+
+## Kod haritası (bu sırayla oku)
+| Dosya | Ne yapar |
+|---|---|
+| `backend/db.py` | Veritabanı tabloları |
+| `backend/core.py` | Ticket analizi, sipariş kaydı (panel ve sohbet ortak) |
+| `backend/customer.py` | Müşteri girişi, sohbet botu, mağaza API'si |
+| `backend/guard.py` | Hız sınırı |
+| `backend/rag.py` | Belgeyi parçalar, mesaja en yakın parçaları bulur |
+| `backend/ai.py` | Promptlar ve Groq çağrıları |
+| `backend/main.py` | API uçları, giriş sistemi |
+| `backend/seed.py` | Örnek veri |
+| `backend/evalset.py` | 100 etiketli test mesajı |
+| `backend/test_app.py` | Testler |
+| `frontend/src/App.jsx` | Ana arayüz |
+| `frontend/src/Portal.jsx` | Müşteri sohbet sayfası |
+| `frontend/src/TicketChat.jsx`, `Integration.jsx` | Panelde müşteri / sohbet geçmişi, mağaza entegrasyonu |
+| `frontend/public/widget.js` | Mağaza sitesine eklenen sohbet balonu |
+| `frontend/src/Admin.jsx` | Yönetim sekmesi: ekip, denetim kaydı, müşteri verisi |
+| `frontend/public/demo-magaza.html` | Balonu denemek için örnek mağaza sayfası |
+| `frontend/src/Extras.jsx` | Siparişler, aksiyon, doğruluk testi, bildirim |
+
+## Yayına alma
+`DEPLOY.md`: Docker, HTTPS, kalıcı disk, yedek.
+
+## Geliştirme
+- Test: `pip install pytest` → `python -m pytest backend`
+- Arayüzü değiştirirsen: `cd frontend` → `npm install` → `npm run build`
+- Modeller `.env` ile değişir: `GROQ_MODEL`, `GROQ_VISION_MODEL`, `GROQ_WHISPER_MODEL`

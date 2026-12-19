@@ -1,0 +1,129 @@
+"""Panelin ve müşteri sohbetinin ortak kullandığı ticket ve sipariş mantığı."""
+import json
+import re
+import secrets
+import time
+
+from fastapi import HTTPException
+from pydantic import BaseModel, Field, field_validator
+
+from . import ai, db, rag
+
+SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}
+VOUCHER_MAX = 500
+EMAIL = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
+
+NO_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # 0/O, 1/I/L karışmasın
+
+
+def new_no():
+    return "VT-" + "".join(secrets.choice(NO_ALPHABET) for _ in range(8))
+
+
+class OrderIn(BaseModel):
+    no: str = Field("", max_length=40, validate_default=True)  # boşsa rastgele üretilir
+    customer: str = Field(min_length=1, max_length=100)
+    email: str = Field(max_length=200, pattern=EMAIL)
+    product: str = Field(min_length=1, max_length=200)
+    status: str = Field(min_length=1, max_length=60)
+    amount: int = Field(gt=0, le=10_000_000)
+
+    @field_validator("no", "email", mode="before")
+    @classmethod
+    def _strip(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("no")
+    @classmethod
+    def _no(cls, v):
+        if not v:
+            return new_no()
+        if len(v) < 2:
+            raise ValueError("Sipariş no en az 2 karakter olmalı.")
+        return v
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, v):
+        return v.lower()
+
+
+def upsert_order(uid, o):
+    """Var olan siparişin iade/çek kayıtlarına dokunmadan bilgilerini günceller."""
+    db.run("""INSERT INTO orders(user_id,no,customer,email,product,status,amount) VALUES(?,?,?,?,?,?,?)
+              ON CONFLICT(user_id,no) DO UPDATE SET customer=excluded.customer, email=excluded.email,
+              product=excluded.product, status=excluded.status, amount=excluded.amount""",
+           uid, o.no, o.customer, o.email, o.product, o.status, o.amount)
+
+
+def audit(org, actor, action, detail=""):
+    db.run("INSERT INTO audit(org,actor,action,detail,ts) VALUES(?,?,?,?,?)", org, actor, action, detail[:300], time.time())
+
+
+def say(chat_id, role, text):
+    db.run("INSERT INTO chat_msgs(chat_id,role,text,created) VALUES(?,?,?,?)", chat_id, role, text, time.time())
+
+
+def chat_msgs(chat_id):
+    return db.query("SELECT role, text, created FROM chat_msgs WHERE chat_id=? ORDER BY id", chat_id)
+
+
+def find_rules(uid, query):
+    """BM25 bulamazsa (ör. 'param yatmadı' ↔ 'iade'), Groq'a eş anlamlı kelimeler yazdırıp tekrar arar."""
+    pool = [c for d in db.query("SELECT * FROM docs WHERE user_id=?", uid) for c in rag.chunks(d["name"], d["content"])]
+    rules = rag.search(query, pool)
+    if not rules and pool and len(query.strip()) >= 12:
+        extra = ai.expand(query, [c["text"][:100] for c in pool])
+        if extra:
+            rules = rag.search(f"{query} {extra}", pool)
+    return rules
+
+
+def valid_action(raw, orders):
+    """Modelin önerisi güvenilmezdir: tür, sipariş ve tutar burada doğrulanır."""
+    if not isinstance(raw, dict):
+        return None
+    order = next((o for o in orders if o["no"] == raw.get("order")), None)
+    kind, amount = raw.get("type"), raw.get("amount")
+    if not order or not isinstance(kind, str) or type(amount) is not int or amount <= 0:
+        return None
+    limit = {"iade": order["amount"] - order["refunded"], "hediye_ceki": 0 if order["voucher"] else VOUCHER_MAX}.get(kind)
+    if limit is None or amount > limit:
+        return None
+    return json.dumps({"type": kind, "order": order["no"], "amount": amount, "applied": False})
+
+
+def analyze_ticket(message, uid, email="", from_customer=False):
+    """email doluysa (doğrulanmış müşteri) onun siparişleri kullanılır. Değilse: panelden elle açılan ticket'ta mesajda geçen
+    sipariş numaraları, müşteri sohbetinden gelen doğrulanmamış ticket'ta hiçbir sipariş (başkasının siparişine aksiyon önerilmesin)."""
+    rules = find_rules(uid, message)
+    if email:
+        orders = db.query("SELECT * FROM orders WHERE user_id=? AND email=? ORDER BY id DESC LIMIT 8", uid, email)
+    elif from_customer:
+        orders = []
+    else:
+        orders = [o for o in db.query("SELECT * FROM orders WHERE user_id=?", uid)
+                  if re.search(rf"(?<!\w){re.escape(o['no'])}(?!\w)", message, re.I)]
+    topics = [r["topic"] for r in db.query("SELECT DISTINCT topic FROM tickets WHERE user_id=? AND status='acik' AND topic!='' LIMIT 30", uid)]
+    past = db.query("SELECT message, reply FROM tickets WHERE user_id=? AND reply IS NOT NULL ORDER BY resolved DESC LIMIT 200", uid)
+    a = ai.analyze(message, rules, topics, rag.search(message, past, k=2, key=lambda x: x["message"]), orders)
+    sources = [rules[i - 1] for i in dict.fromkeys(a.sources) if 1 <= i <= len(rules)]
+    return {"title": a.title, "summary": a.summary, "category": a.category, "urgency": a.urgency,
+            "sentiment": a.sentiment, "topic": a.topic.strip(), "draft": a.draft, "confidence": a.confidence,
+            "needs_human": int(a.confidence < 60 or not sources), "sources": json.dumps(sources, ensure_ascii=False),
+            "action": valid_action(a.action, orders)}
+
+
+def insert_ticket(fields):
+    cols = ",".join(fields)
+    return db.run(f"INSERT INTO tickets({cols}) VALUES({','.join('?' * len(fields))})", *fields.values())
+
+
+def analyze_later(tid, message, uid, email=""):
+    try:
+        f = analyze_ticket(message, uid, email, from_customer=True)
+    except HTTPException:
+        return  # ticket "insan kontrolü gerekli" olarak kalır
+    sets = ",".join(f"{k}=?" for k in f)
+    db.run(f"UPDATE tickets SET {sets}, due=created+? WHERE id=?", *f.values(), SLA_HOURS[f["urgency"]] * 3600, tid)

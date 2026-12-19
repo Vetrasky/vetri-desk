@@ -1,0 +1,518 @@
+"""API uçları. Çalıştır: uvicorn backend.main:app"""
+import csv
+import hashlib
+import hmac
+import io
+import itertools
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
+from pypdf import PdfReader
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env", encoding="utf-8-sig")
+
+from . import ai, core, customer, db, evalset, guard, rag, seed  # noqa: E402
+from .core import SLA_HOURS, OrderIn  # noqa: E402
+
+db.init()
+app = FastAPI(title="V.E.T.R.I. Desk")
+
+ORDER = {"kritik": 0, "yuksek": 1, "orta": 2, "dusuk": 3}
+MAX_UPLOAD = 15 * 1024 * 1024
+ORDER_FIELDS = ("no", "customer", "email", "product", "status", "amount")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/api/config")
+def config():
+    return {"invite": bool(os.getenv("INVITE_CODE")), "public": os.getenv("PUBLIC_URL", "").rstrip("/")}
+
+
+# ---------- auth ----------
+class Login(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    password: str = Field(min_length=6, max_length=200)
+    invite: str = Field("", max_length=100)
+
+
+def _hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 300_000)
+
+
+def _start_session(request, response, user_id):
+    token = secrets.token_urlsafe(32)
+    db.run("INSERT INTO sessions VALUES(?,?,?)", token, user_id, time.time() + 7 * 86400)
+    response.set_cookie("session", token, httponly=True, samesite="strict", max_age=7 * 86400,
+                        secure=request.url.scheme == "https")
+
+
+def who(session: str | None = Cookie(None)) -> dict:
+    """Oturumun sahibi: org = verilerin ait olduğu işletme (ekip üyeleri için işletme sahibinin kimliği)."""
+    rows = db.query("""SELECT u.id, u.username, u.role, COALESCE(u.org, u.id) AS org FROM sessions s
+                       JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?""", session or "", time.time())
+    if not rows:
+        raise HTTPException(401, "Giriş yapmalısın.")
+    return rows[0]
+
+
+def user(w: dict = Depends(who)) -> int:
+    return w["org"]
+
+
+def admin(w: dict = Depends(who)) -> dict:
+    if w["role"] != "admin":
+        raise HTTPException(403, "Bu işlem için yönetici olmalısın.")
+    return w
+
+
+@app.post("/api/register")
+def register(body: Login, request: Request, response: Response):
+    guard.check(f"register:{guard.ip(request)}", 20, 3600)
+    guard.hit(f"register:{guard.ip(request)}")
+    code = os.getenv("INVITE_CODE")
+    if code and not hmac.compare_digest(body.invite.encode(), code.encode()):
+        raise HTTPException(403, "Davet kodu hatalı.")
+    if db.query("SELECT 1 FROM users WHERE username=?", body.username):
+        raise HTTPException(409, "Bu kullanıcı adı alınmış.")
+    salt = secrets.token_bytes(16)
+    uid = db.run("INSERT INTO users(username,salt,pw) VALUES(?,?,?)", body.username, salt, _hash(body.password, salt))
+    _start_session(request, response, uid)
+    return {"ok": True}
+
+
+@app.post("/api/login")
+def login(body: Login, request: Request, response: Response):
+    keys = [f"agent:{guard.ip(request)}:{body.username.lower()}", f"agent:{guard.ip(request)}"]  # kullanıcı başına ve IP başına
+    for key, limit in zip(keys, (10, 30)):
+        guard.check(key, limit, 900)
+    rows = db.query("SELECT * FROM users WHERE username=?", body.username)
+    if not rows or not hmac.compare_digest(rows[0]["pw"], _hash(body.password, rows[0]["salt"])):
+        for key in keys:
+            guard.hit(key)
+        raise HTTPException(401, "Kullanıcı adı veya şifre hatalı.")
+    _start_session(request, response, rows[0]["id"])
+    core.audit(rows[0]["org"] or rows[0]["id"], rows[0]["username"], "login", guard.ip(request))
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response, session: str | None = Cookie(None)):
+    db.run("DELETE FROM sessions WHERE token=?", session or "")
+    response.delete_cookie("session")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(w: dict = Depends(who)):
+    org = w["org"]
+    db.run("UPDATE users SET portal=? WHERE id=? AND portal IS NULL", secrets.token_urlsafe(12), org)
+    db.run("UPDATE users SET apikey=? WHERE id=? AND apikey IS NULL", secrets.token_urlsafe(24), org)
+    biz = db.query("SELECT username, portal, apikey FROM users WHERE id=?", org)[0]
+    return {"username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
+            "apikey": biz["apikey"] if w["role"] == "admin" else None}
+
+
+@app.post("/api/apikey/rotate")
+def rotate_key(w: dict = Depends(admin)):
+    key = secrets.token_urlsafe(24)
+    db.run("UPDATE users SET apikey=? WHERE id=?", key, w["org"])
+    core.audit(w["org"], w["username"], "apikey.rotate")
+    return {"apikey": key}
+
+
+# ---------- ekip, denetim kaydı, müşteri verisi (yalnızca yönetici) ----------
+class Member(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    password: str = Field(min_length=6, max_length=200)
+    role: Literal["admin", "agent"]
+
+
+@app.get("/api/team")
+def team_list(w: dict = Depends(admin)):
+    return db.query("SELECT id, username, role, org IS NULL AS owner FROM users WHERE id=?1 OR org=?1 ORDER BY id", w["org"])
+
+
+@app.post("/api/team")
+def team_add(body: Member, w: dict = Depends(admin)):
+    if db.query("SELECT 1 FROM users WHERE username=?", body.username):
+        raise HTTPException(409, "Bu kullanıcı adı alınmış.")
+    salt = secrets.token_bytes(16)
+    db.run("INSERT INTO users(username,salt,pw,org,role) VALUES(?,?,?,?,?)",
+           body.username, salt, _hash(body.password, salt), w["org"], body.role)
+    core.audit(w["org"], w["username"], "team.add", f"{body.username} ({body.role})")
+    return {"ok": True}
+
+
+@app.delete("/api/team/{mid}")
+def team_remove(mid: int, w: dict = Depends(admin)):
+    rows = db.query("SELECT id, username FROM users WHERE id=? AND org=?", mid, w["org"])
+    if not rows:
+        raise HTTPException(404, "Ekip üyesi bulunamadı.")
+    if mid == w["id"]:
+        raise HTTPException(409, "Kendini silemezsin.")
+    db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    db.run("DELETE FROM users WHERE id=?", mid)
+    core.audit(w["org"], w["username"], "team.remove", rows[0]["username"])
+    return {"ok": True}
+
+
+@app.get("/api/audit")
+def audit_log(w: dict = Depends(admin)):
+    return db.query("SELECT actor, action, detail, ts FROM audit WHERE org=? ORDER BY id DESC LIMIT 200", w["org"])
+
+
+def _email(email):
+    email = email.strip().lower()
+    if not re.fullmatch(core.EMAIL, email):
+        raise HTTPException(422, "Geçerli bir e-posta gir.")
+    return email
+
+
+def _tag(email):
+    """Denetim kaydına e-posta değil kısa özeti yazılır; silinen kişinin verisi kayıtta kalmasın."""
+    return "müşteri#" + hashlib.sha256(email.encode()).hexdigest()[:10]
+
+
+@app.get("/api/customers/export")
+def customer_export(email: str, w: dict = Depends(admin)):
+    """KVKK/GDPR erişim hakkı: bir müşterinin bu işletmedeki tüm verisi."""
+    uid, email = w["org"], _email(email)
+    chats = db.query("SELECT id, created FROM chats WHERE user_id=? AND email=?", uid, email)
+    marks = ",".join("?" * len(chats))
+    core.audit(uid, w["username"], "customer.export", _tag(email))
+    return {"email": email,
+            "orders": db.query("SELECT no, customer, product, status, amount, refunded, voucher FROM orders WHERE user_id=? AND email=?", uid, email),
+            "tickets": db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))",
+                                uid, email, *[c["id"] for c in chats]),
+            "chats": [{"created": c["created"], "messages": core.chat_msgs(c["id"])} for c in chats]}
+
+
+@app.delete("/api/customers")
+def customer_delete(email: str, w: dict = Depends(admin)):
+    """KVKK/GDPR silme hakkı: müşterinin sipariş, sohbet, ticket ve oturumları silinir. Denetim kaydına yalnızca sayılar yazılır."""
+    uid, email = w["org"], _email(email)
+    with closing(db.connect()) as con, con:
+        ids = [r["id"] for r in con.execute("SELECT id FROM chats WHERE user_id=? AND email=?", (uid, email))]
+        marks = ",".join("?" * len(ids))
+        messages = con.execute(f"DELETE FROM chat_msgs WHERE chat_id IN ({marks})", ids).rowcount if ids else 0
+        con.execute("DELETE FROM chats WHERE user_id=? AND email=?", (uid, email))
+        tickets = con.execute(f"DELETE FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))", (uid, email, *ids)).rowcount
+        orders = con.execute("DELETE FROM orders WHERE user_id=? AND email=?", (uid, email)).rowcount
+        con.execute("DELETE FROM cust_sessions WHERE user_id=? AND email=?", (uid, email))
+    out = {"orders": orders, "tickets": tickets, "chats": len(ids), "messages": messages}
+    core.audit(uid, w["username"], "customer.delete", f"{_tag(email)} " + json.dumps(out))
+    return out
+
+
+# ---------- ticket'lar ----------
+def _public(t):
+    return {**t, "sources": json.loads(t["sources"]), "needs_human": bool(t["needs_human"]),
+            "action": json.loads(t["action"]) if t["action"] else None}
+
+
+def _own_chat(t, uid):
+    """chat_id yalnızca sohbet bu işletmeye aitse geçerlidir (kimlikler silinince yeniden kullanılabilir)."""
+    return bool(t["chat_id"]) and bool(db.query("SELECT 1 FROM chats WHERE id=? AND user_id=?", t["chat_id"], uid))
+
+
+def _one(tid, uid):
+    rows = db.query("SELECT * FROM tickets WHERE id=? AND user_id=?", tid, uid)
+    if not rows:
+        raise HTTPException(404, "Ticket bulunamadı.")
+    return _public(rows[0])
+
+
+class NewTicket(BaseModel):
+    message: str = Field(min_length=3, max_length=8000)
+
+
+@app.post("/api/tickets")
+def create_ticket(body: NewTicket, uid: int = Depends(user)):
+    f = core.analyze_ticket(body.message, uid)
+    now = time.time()
+    tid = core.insert_ticket({**f, "user_id": uid, "message": body.message, "created": now,
+                              "due": now + SLA_HOURS[f["urgency"]] * 3600})
+    return _one(tid, uid)
+
+
+@app.get("/api/tickets")
+def list_tickets(uid: int = Depends(user)):
+    rows = [_public(t) for t in db.query("SELECT * FROM tickets WHERE user_id=?", uid)]
+    return sorted(rows, key=lambda t: (t["status"] != "acik", ORDER[t["urgency"]], t["due"]))
+
+
+@app.get("/api/tickets/{tid}/chat")
+def ticket_chat(tid: int, uid: int = Depends(user)):
+    t = _one(tid, uid)
+    return core.chat_msgs(t["chat_id"]) if _own_chat(t, uid) else []
+
+
+class Resolve(BaseModel):
+    reply: str = Field(min_length=1, max_length=8000)
+
+
+@app.post("/api/tickets/{tid}/resolve")
+def resolve(tid: int, body: Resolve, w: dict = Depends(who)):
+    uid = w["org"]
+    t = _one(tid, uid)
+    db.run("UPDATE tickets SET status='cozuldu', reply=?, resolved=? WHERE id=?", body.reply, time.time(), tid)
+    if _own_chat(t, uid):
+        core.say(t["chat_id"], "agent", body.reply)  # müşteri cevabı sohbetinde görür
+    core.audit(uid, w["username"], "ticket.resolve", f"#{tid}")
+    return _one(tid, uid)
+
+
+@app.post("/api/tickets/{tid}/reopen")
+def reopen(tid: int, w: dict = Depends(who)):
+    uid = w["org"]
+    _one(tid, uid)
+    db.run("UPDATE tickets SET status='acik', resolved=NULL WHERE id=?", tid)
+    core.audit(uid, w["username"], "ticket.reopen", f"#{tid}")
+    return _one(tid, uid)
+
+
+@app.delete("/api/tickets/{tid}")
+def delete_ticket(tid: int, w: dict = Depends(admin)):
+    uid = w["org"]
+    _one(tid, uid)
+    core.audit(uid, w["username"], "ticket.delete", f"#{tid}")
+    db.run("UPDATE chats SET ticket_id=NULL WHERE ticket_id=? AND user_id=?", tid, uid)
+    db.run("DELETE FROM tickets WHERE id=?", tid)
+    return {"ok": True}
+
+
+# ---------- siparişler ve aksiyonlar ----------
+def _add_order(uid, o):
+    try:
+        db.run("INSERT INTO orders(user_id,no,customer,email,product,status,amount) VALUES(?,?,?,?,?,?,?)",
+               uid, o.no, o.customer, o.email, o.product, o.status, o.amount)
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Bu sipariş numarası zaten var.")
+
+
+@app.get("/api/orders")
+def list_orders(w: dict = Depends(admin)):
+    return db.query("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC", w["org"])
+
+
+@app.post("/api/orders")
+def add_order(body: OrderIn, w: dict = Depends(admin)):
+    _add_order(w["org"], body)
+    core.audit(w["org"], w["username"], "order.add", body.no)
+    return {"ok": True, "no": body.no}
+
+
+@app.post("/api/orders/import")
+def import_orders(file: UploadFile, w: dict = Depends(admin)):
+    uid = w["org"]
+    text = _read(file).decode("utf-8-sig", errors="replace")
+    head = text.splitlines()[0] if text.strip() else ""
+    reader = csv.DictReader(io.StringIO(text), delimiter=";" if head.count(";") > head.count(",") else ",")
+    names = {(h or "").strip().lower() for h in reader.fieldnames or []}
+    if set(ORDER_FIELDS[1:]) - names:
+        raise HTTPException(422, "İlk satır şu sütunları içermeli: " + ", ".join(ORDER_FIELDS[1:]) + " (no sütunu isteğe bağlı)")
+    ok, errors = 0, []
+    for line, row in enumerate(itertools.islice(reader, 5000), start=2):
+        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+        try:
+            core.upsert_order(uid, OrderIn(**{k: row.get(k, "") for k in ORDER_FIELDS}))
+            ok += 1
+        except ValidationError:
+            errors.append(f"Satır {line}: geçersiz değer")
+    core.audit(uid, w["username"], "order.import", f"{ok} sipariş, {len(errors)} hatalı satır")
+    return {"upserted": ok, "errors": errors[:5], "error_count": len(errors)}
+
+
+@app.post("/api/orders/sample")
+def sample_orders(w: dict = Depends(admin)):
+    uid = w["org"]
+    if db.query("SELECT 1 FROM orders WHERE user_id=? LIMIT 1", uid):
+        raise HTTPException(409, "Örnek siparişler yalnızca liste boşken yüklenir.")
+    for row in seed.ORDERS:
+        _add_order(uid, OrderIn(**dict(zip(ORDER_FIELDS, row))))
+    core.audit(uid, w["username"], "order.sample")
+    return {"ok": True}
+
+
+@app.delete("/api/orders/{oid}")
+def delete_order(oid: int, w: dict = Depends(admin)):
+    rows = db.query("SELECT no FROM orders WHERE id=? AND user_id=?", oid, w["org"])
+    if not rows:
+        raise HTTPException(404, "Sipariş bulunamadı.")
+    db.run("DELETE FROM orders WHERE id=?", oid)
+    core.audit(w["org"], w["username"], "order.delete", rows[0]["no"])
+    return {"ok": True}
+
+
+@app.post("/api/tickets/{tid}/action")
+def apply_action(tid: int, w: dict = Depends(admin)):
+    uid = w["org"]
+    _one(tid, uid)
+    with closing(db.connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT action FROM tickets WHERE id=? AND status='acik'", (tid,)).fetchone()
+        act = json.loads(row["action"]) if row and row["action"] else None
+        if not act or act["applied"]:
+            raise HTTPException(409, "Uygulanacak aksiyon yok.")
+        if act["type"] == "iade":
+            sql, args = "UPDATE orders SET refunded=refunded+?1 WHERE user_id=?2 AND no=?3 AND refunded+?1<=amount", ()
+        else:
+            sql, args = "UPDATE orders SET voucher=?1 WHERE user_id=?2 AND no=?3 AND voucher=0", ()
+        if not con.execute(sql, (act["amount"], uid, act["order"], *args)).rowcount:
+            raise HTTPException(409, "Sipariş bulunamadı ya da bu işlem daha önce yapılmış.")
+        con.execute("UPDATE tickets SET action=? WHERE id=?", (json.dumps({**act, "applied": True}), tid))
+    core.audit(uid, w["username"], "action.apply", f"#{tid} {act['type']} {act['order']} {act['amount']} TL")
+    return _one(tid, uid)
+
+
+# ---------- doğruluk testi ----------
+@app.post("/api/eval/{i}")
+def evaluate(i: int, uid: int = Depends(user)):
+    items = evalset.load()
+    if not 0 <= i < len(items):
+        raise HTTPException(404, "Test mesajı yok.")
+    cat, urg, message = items[i]
+    a = ai.analyze(message, rag.search(message, rag.chunks("kurallar", seed.RULES)), [], [])
+    return {"message": message, "expected": {"category": cat, "urgency": urg},
+            "got": {"category": a.category, "urgency": a.urgency}}
+
+
+# ---------- ses ve görsel ----------
+def _read(file):
+    data = file.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "Dosya 15 MB'tan büyük olamaz.")
+    return data
+
+
+@app.post("/api/transcribe")
+def transcribe(file: UploadFile, uid: int = Depends(user)):
+    return {"text": ai.transcribe(file.filename or "ses.webm", _read(file))}
+
+
+@app.post("/api/image")
+def image(file: UploadFile, uid: int = Depends(user)):
+    if file.content_type not in ("image/png", "image/jpeg", "image/webp"):
+        raise HTTPException(415, "PNG, JPG veya WEBP yükle.")
+    return {"text": ai.read_image(file.content_type, _read(file))}
+
+
+# ---------- kurallar (RAG belgeleri) ----------
+@app.get("/api/docs")
+def list_docs(uid: int = Depends(user)):
+    return db.query("SELECT id, name, content FROM docs WHERE user_id=? ORDER BY id DESC", uid)
+
+
+@app.post("/api/docs")
+def add_doc(file: UploadFile, w: dict = Depends(admin)):
+    uid = w["org"]
+    data, name = _read(file), file.filename or "belge.txt"
+    if name.lower().endswith(".pdf"):
+        try:
+            text = "\n\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(data)).pages)
+        except Exception:
+            raise HTTPException(422, "PDF okunamadı.")
+    elif name.lower().endswith((".txt", ".md")):
+        text = data.decode("utf-8", errors="replace")
+    else:
+        raise HTTPException(415, "PDF, TXT veya MD yükle.")
+    if not text.strip():
+        raise HTTPException(422, "Belgede okunabilir metin yok.")
+    db.run("INSERT INTO docs(user_id,name,content) VALUES(?,?,?)", uid, name, text)
+    core.audit(uid, w["username"], "doc.add", name)
+    return {"ok": True}
+
+
+@app.delete("/api/docs/{did}")
+def delete_doc(did: int, w: dict = Depends(admin)):
+    rows = db.query("SELECT name FROM docs WHERE id=? AND user_id=?", did, w["org"])
+    if not rows:
+        raise HTTPException(404, "Belge bulunamadı.")
+    db.run("DELETE FROM docs WHERE id=?", did)
+    core.audit(w["org"], w["username"], "doc.delete", rows[0]["name"])
+    return {"ok": True}
+
+
+# ---------- dashboard, rapor, asistan ----------
+@app.get("/api/stats")
+def stats(uid: int = Depends(user)):
+    now = time.time()
+    rows = db.query("SELECT * FROM tickets WHERE user_id=?", uid)
+    open_ = [t for t in rows if t["status"] == "acik"]
+    recent = Counter(t["topic"] for t in open_ if t["topic"] and t["created"] > now - 86400)
+    return {
+        "open": len(open_),
+        "resolved": len(rows) - len(open_),
+        "overdue": sum(t["due"] < now for t in open_),
+        "needs_human": sum(t["needs_human"] for t in open_),
+        "urgency": Counter(t["urgency"] for t in open_),
+        "category": Counter(t["category"] for t in open_),
+        "sentiment": Counter(t["sentiment"] for t in open_),
+        "alarms": [{"topic": k, "count": n} for k, n in recent.most_common() if n >= 3],
+    }
+
+
+@app.post("/api/report")
+def report(uid: int = Depends(user)):
+    rows = db.query("SELECT id,title,category,urgency,sentiment,topic,status FROM tickets WHERE user_id=? AND created>? ORDER BY id DESC LIMIT 120",
+                    uid, time.time() - 7 * 86400)
+    if not rows:
+        raise HTTPException(422, "Son 7 günde ticket yok.")
+    lines = "\n".join(" | ".join(str(v) for v in r.values()) for r in rows)
+    return {"text": ai.ask("Haftalık destek raporu yaz: genel durum, en sık 3 sorun, riskler, önerilen 3 aksiyon.",
+                           f"SON 7 GÜNÜN TICKET'LARI (id|başlık|kategori|aciliyet|duygu|konu|durum):\n{lines}")}
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=2, max_length=1000)
+
+
+@app.post("/api/ask")
+def ask(body: Question, uid: int = Depends(user)):
+    now = time.time()
+    rows = [t for t in list_tickets(uid) if t["status"] == "acik"][:40]
+    lines = "\n".join(f"#{t['id']} {t['urgency']} | {t['category']} | {t['title']} | {t['summary']} | SLA: {(t['due'] - now) / 3600:.1f} saat" for t in rows)
+    return {"text": ai.ask(body.question, f"AÇIK TICKET'LAR (öncelik sırasıyla):\n{lines or '(yok)'}")}
+
+
+@app.post("/api/seed")
+def load_seed(w: dict = Depends(admin)):
+    uid = w["org"]
+    if db.query("SELECT 1 FROM tickets WHERE user_id=? LIMIT 1", uid):
+        raise HTTPException(409, "Örnek veri yalnızca boş hesaba yüklenir.")
+    seed.load(uid, SLA_HOURS)
+    return {"ok": True}
+
+
+app.include_router(customer.router)
+
+dist = ROOT / "frontend" / "dist"
+if dist.exists():
+    app.mount("/", StaticFiles(directory=dist, html=True))

@@ -1,0 +1,210 @@
+"""Müşteri tarafı (sipariş no + e-posta girişi, V.E.T.R.I. sohbeti) ve mağaza sipariş API'si."""
+import secrets
+import time
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from . import ai, core, db, guard
+
+router = APIRouter(prefix="/api")
+
+LOGIN_PER_IP, LOGIN_PER_ORDER, LOGIN_PER_EMAIL = 8, 10, 10    # 15 dakikada başarısız giriş denemesi
+CHAT_PER_IP, CHAT_PER_PORTAL = 40, 600   # saatte mesaj
+SESSION_DAYS = 7
+TOO_MANY = "Çok fazla mesaj gönderildi, biraz sonra tekrar dene."
+RISKY = ("iade", "onaylan", "hediye çeki", "tazminat", " tl")  # bilgi cevabı olmayan yanıtlarda söz verilmesin
+FORWARDED = " Talebini destek ekibimize ilettim; cevap gelince bu sohbette görünecek."
+NO_INFO = "Bu konuda kesin bilgim yok." + FORWARDED
+AI_DOWN = "Şu an yanıt veremiyorum." + FORWARDED
+
+
+def _owner(portal):
+    rows = db.query("SELECT id, username FROM users WHERE portal=?", portal)
+    if not rows:
+        raise HTTPException(404, "Bu destek linki geçersiz.")
+    return rows[0]
+
+
+def _customer(owner, token):
+    if not token:
+        return None
+    rows = db.query("SELECT email, customer FROM cust_sessions WHERE token=? AND user_id=? AND expires>?",
+                    token, owner["id"], time.time())
+    return rows[0] if rows else None
+
+
+class CustLogin(BaseModel):
+    order_no: str = Field(min_length=2, max_length=40)
+    email: str = Field(min_length=3, max_length=200)
+
+
+@router.post("/c/{portal}/login")
+def c_login(portal: str, body: CustLogin, request: Request):
+    owner = _owner(portal)
+    no, email = body.order_no.strip().lower(), body.email.strip().lower()
+    keys = [f"login:{owner['id']}:{guard.ip(request)}", f"login:{owner['id']}:{no}", f"login:{owner['id']}:@{email}"]
+    for key, limit in zip(keys, (LOGIN_PER_IP, LOGIN_PER_ORDER, LOGIN_PER_EMAIL)):
+        guard.check(key, limit, 900)
+    rows = db.query("SELECT customer, email FROM orders WHERE user_id=? AND lower(no)=? AND email=? AND email!=''",
+                    owner["id"], no, email)
+    if not rows:
+        for key in keys:
+            guard.hit(key)
+        raise HTTPException(401, "Sipariş numarası ve e-posta eşleşmedi.")
+    token = secrets.token_urlsafe(32)
+    db.run("INSERT INTO cust_sessions VALUES(?,?,?,?,?)", token, owner["id"], rows[0]["email"], rows[0]["customer"],
+           time.time() + SESSION_DAYS * 86400)
+    return {"token": token}
+
+
+@router.get("/c/{portal}/me")
+def c_me(portal: str, x_customer: str | None = Header(None)):
+    owner = _owner(portal)
+    cust = _customer(owner, x_customer)
+    out = {"business": owner["username"], "customer": None, "orders": []}
+    if cust:
+        out["customer"] = {"name": cust["customer"], "email": cust["email"]}
+        out["orders"] = db.query(
+            "SELECT no, product, status, amount, refunded, voucher FROM orders WHERE user_id=? AND email=? ORDER BY id DESC LIMIT 20",
+            owner["id"], cust["email"])
+    return out
+
+
+@router.get("/c/{portal}/chats")
+def c_chats(portal: str, x_customer: str | None = Header(None)):
+    """Giriş yapmış müşterinin tüm talepleri; başka cihazdan girince de aynı liste gelir."""
+    owner = _owner(portal)
+    cust = _customer(owner, x_customer)
+    if not cust:
+        raise HTTPException(401, "Taleplerini görmek için giriş yap.")
+    rows = db.query("""SELECT c.*,
+        (SELECT text FROM chat_msgs WHERE chat_id=c.id AND role='customer' ORDER BY id LIMIT 1) AS first,
+        (SELECT MAX(created) FROM chat_msgs WHERE chat_id=c.id) AS updated
+        FROM chats c WHERE c.user_id=? AND c.email=? ORDER BY updated DESC LIMIT 30""", owner["id"], cust["email"])
+    return [{"key": r["key"], "title": (r["first"] or "")[:60], "updated": r["updated"],
+             "state": "human" if _open_ticket(r) else "bot"} for r in rows]
+
+
+@router.post("/c/{portal}/logout")
+def c_logout(portal: str, x_customer: str | None = Header(None)):
+    owner = _owner(portal)
+    db.run("DELETE FROM cust_sessions WHERE token=? AND user_id=?", x_customer or "", owner["id"])
+    return {"ok": True}
+
+
+class ChatIn(BaseModel):
+    key: str | None = Field(None, max_length=64)
+    message: str = Field(min_length=1, max_length=2000)
+
+
+def _chat(owner, key, cust):
+    """Doğrulanmış bir müşteriye bağlanmış sohbet, yalnızca o müşterinin oturumuyla açılır (ortak cihaz)."""
+    rows = db.query("SELECT * FROM chats WHERE key=? AND user_id=?", key or "", owner["id"])
+    if not rows or (rows[0]["email"] and (not cust or cust["email"] != rows[0]["email"])):
+        return None
+    return rows[0]
+
+
+def _open_ticket(chat):
+    """Sohbete ait, hâlâ açık ticket (kimlikler yeniden kullanılabildiği için işletme ve sohbetle de eşleştirilir)."""
+    if not chat["ticket_id"]:
+        return None
+    rows = db.query("SELECT id FROM tickets WHERE id=? AND user_id=? AND chat_id=? AND status='acik'",
+                    chat["ticket_id"], chat["user_id"], chat["id"])
+    return rows[0] if rows else None
+
+
+def _reply(chat, state):
+    return {"key": chat["key"], "state": state, "messages": core.chat_msgs(chat["id"])}
+
+
+@router.post("/c/{portal}/chat")
+def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, x_customer: str | None = Header(None)):
+    owner, uid = _owner(portal), None
+    uid = owner["id"]
+    text = body.message.strip()
+    if not text:
+        raise HTTPException(422, "Mesaj boş olamaz.")
+    keys = [f"chat:{uid}:{guard.ip(request)}", f"chat:{uid}"]
+    for key, limit in zip(keys, (CHAT_PER_IP, CHAT_PER_PORTAL)):
+        guard.check(key, limit, 3600, TOO_MANY)
+    for key in keys:
+        guard.hit(key)
+
+    cust = _customer(owner, x_customer)
+    chat = _chat(owner, body.key, cust)
+    if not chat:
+        cid = db.run("INSERT INTO chats(user_id,key,created) VALUES(?,?,?)", uid, secrets.token_urlsafe(16), time.time())
+        chat = db.query("SELECT * FROM chats WHERE id=?", cid)[0]
+    if cust and chat["email"] != cust["email"]:
+        db.run("UPDATE chats SET email=?, customer=? WHERE id=?", cust["email"], cust["customer"], chat["id"])
+        chat = db.query("SELECT * FROM chats WHERE id=?", chat["id"])[0]
+    core.say(chat["id"], "customer", text)
+
+    ticket = _open_ticket(chat)
+    if ticket:  # insan devrede: bot susar, mesaj ticket'a eklenir
+        db.run("UPDATE tickets SET message=substr(message||?,1,8000) WHERE id=?", f"\n\n— Müşteri ek mesaj: {text}", ticket["id"])
+        return _reply(chat, "human")
+    if chat["ticket_id"]:
+        db.run("UPDATE chats SET ticket_id=NULL WHERE id=?", chat["id"])
+
+    msgs = core.chat_msgs(chat["id"])
+    customer_msgs = [m["text"] for m in msgs if m["role"] == "customer"]
+    orders = db.query("SELECT * FROM orders WHERE user_id=? AND email=? ORDER BY id DESC LIMIT 8", uid, cust["email"]) if cust else []
+    try:
+        rules = core.find_rules(uid, " ".join(customer_msgs[-3:]))
+        r = ai.support_reply(owner["username"], msgs[-12:], rules, orders)
+        kind, reply = r.kind, r.reply
+        grounded = any(1 <= i <= len(rules) for i in r.sources) or (r.order_used and bool(orders))
+        if kind == "answer" and not grounded:  # kaynaksız cevap müşteriye gösterilmez
+            kind, reply = "escalate", NO_INFO
+        elif kind in ("smalltalk", "login") and any(w in reply.lower() for w in RISKY):
+            kind, reply = "escalate", NO_INFO
+        elif kind == "escalate" and "ekib" not in reply.lower():
+            reply += FORWARDED
+    except HTTPException:
+        kind, reply = "escalate", AI_DOWN
+    core.say(chat["id"], "bot", reply)
+
+    if kind != "escalate":
+        return _reply(chat, "bot")
+    message, now = "\n".join(customer_msgs[-8:])[-4000:], time.time()
+    tid = core.insert_ticket({
+        "user_id": uid, "message": message, "chat_id": chat["id"], "customer": chat["customer"], "email": chat["email"],
+        "created": now, "due": now + core.SLA_HOURS["orta"] * 3600, "title": message[:60], "summary": "",
+        "category": "diger", "urgency": "orta", "sentiment": "notr", "topic": "", "draft": "", "confidence": 0,
+        "needs_human": 1, "sources": "[]"})
+    db.run("UPDATE chats SET ticket_id=? WHERE id=?", tid, chat["id"])
+    tasks.add_task(core.analyze_later, tid, message, uid, chat["email"])
+    return _reply(chat, "human")
+
+
+@router.get("/c/{portal}/chat/{key}")
+def c_chat_get(portal: str, key: str, x_customer: str | None = Header(None)):
+    owner = _owner(portal)
+    chat = _chat(owner, key, _customer(owner, x_customer))
+    if not chat:
+        raise HTTPException(404, "Sohbet bulunamadı.")
+    return _reply(chat, "human" if _open_ticket(chat) else "bot")
+
+
+# ---------- mağaza sipariş API'si ----------
+def shop(authorization: str | None = Header(None)) -> int:
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    rows = db.query("SELECT id FROM users WHERE apikey=?", token) if token else []
+    if not rows:
+        raise HTTPException(401, "API anahtarı geçersiz.")
+    return rows[0]["id"]
+
+
+class OrdersIn(BaseModel):
+    orders: list[core.OrderIn] = Field(min_length=1, max_length=500)
+
+
+@router.post("/v1/orders")
+def v1_orders(body: OrdersIn | core.OrderIn, uid: int = Depends(shop)):
+    items = body.orders if isinstance(body, OrdersIn) else [body]
+    for o in items:
+        core.upsert_order(uid, o)
+    return {"upserted": len(items), "nos": [o.no for o in items]}

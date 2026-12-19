@@ -1,0 +1,67 @@
+# Yayına alma
+
+Amaç: müşterilerin linke her yerden girebilmesi. Gerekenler: Docker çalıştırabilen bir sunucu (VPS) ya da kalıcı disk (volume) veren bir platform.
+
+## Önce bilmen gerekenler
+- **Veri tek bir dosyada** (`/data/data.db`). Disk kalıcı değilse her yeniden başlatmada sipariş, ticket ve sohbetler silinir. Ücretsiz katmanlarda çoğu zaman disk kalıcı olmaz; platformun "persistent volume / disk" özelliğini ve `/data` yoluna bağlanabildiğini kontrol et.
+- **Groq limiti:** ücretsiz planda günde yaklaşık 1000 istek var. Bir sohbet mesajı 1-3 istek harcar; yani günde birkaç yüz müşteri mesajı. Gerçek müşteri trafiğinde ücretli plan gerekir.
+- **`INVITE_CODE` mutlaka koy.** Yoksa internetteki herkes kayıt olup Groq kotanı kullanabilir.
+- Müşteri e-postaları kişisel veridir (KVKK). Yalnızca gerekeni sakla, yedeği korumalı tut.
+
+- **`PUBLIC_URL`** (isteğe bağlı): sabit alan adın varsa panel balon kodunu ve müşteri linkini bu adresle üretir.
+- **`PROXY_HOPS`** (Dockerfile'da 1): uygulamanın önünde kaç proxy olduğu. Caddy ya da platformun kendi yönlendiricisi = 1; Cloudflare + Caddy = 2. Yanlış ayarlanırsa giriş ve mesaj sınırları herkese ortak ya da atlatılabilir olur.
+
+## Hızlı deneme: kendi bilgisayarını internete aç
+Müşteri başka bir bilgisayardan / telefondan girsin diye, kurulum yapmadan:
+1. `.env` içinde `INVITE_CODE=` satırına bir kod yaz.
+2. [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) kur (Windows: `winget install Cloudflare.cloudflared`).
+3. `internete-ac.bat` çift tıkla (Mac/Linux: `./baslat.sh paylas`). Çıkan `https://....trycloudflare.com` adresini bul.
+4. Paneli **o adresten** aç. Balon kodu, müşteri linki ve örnek mağaza sayfası artık bu adresle üretilir.
+
+Sınırları: adres her başlatışta değişir, bilgisayar kapanınca site kapanır, kesinti garantisi yoktur. Kalıcı iş için aşağıdaki sunucu seçeneklerini kullan.
+
+## Ekip, denetim, KVKK
+- **Rol:** Panelde Yönetim → Ekip. *Temsilci* yalnızca ticket görür, cevaplar, çözer. Sipariş, kurallar, para işlemi (iade / çek), API anahtarı ve silme yönetici işidir.
+- **Denetim kaydı:** kim ne zaman ne yaptı (giriş, çözme, para işlemi, silme, dışa aktarma). Yönetim → Denetim kaydı.
+- **KVKK:** Yönetim → Müşteri verisi: e-posta ile müşterinin tüm verisini indir veya kalıcı sil.
+
+## Bu sürümün sınırları (büyük kurumsal kullanım için)
+- **Veritabanı SQLite (tek dosya):** tek sunucuda küçük-orta trafik için yeterli; çok sunuculu ya da çok yüksek trafik için PostgreSQL'e geçmek gerekir. Henüz yapılmadı.
+- **Giriş:** kullanıcı adı + şifre. SSO (Google/Microsoft), iki adımlı doğrulama, e-posta ile şifre sıfırlama yok.
+- **Müşteri girişi:** sipariş no + e-posta. Müşteriye e-posta ile tek kullanımlık kod göndermek daha güvenli olur; bunun için e-posta (SMTP) servisi gerekir, yok.
+- Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
+
+## Seçenek A: kendi sunucun (VPS)
+```sh
+git clone <repo> && cd ticket-bot      # ya da zip'i çıkar
+cp .env.example .env                    # GROQ_API_KEY ve INVITE_CODE'u doldur
+docker build -t vetri-desk .
+docker run -d --name vetri --restart unless-stopped -p 127.0.0.1:8000:8000 \
+  -v vetri-data:/data --env-file .env vetri-desk
+```
+HTTPS için önüne Caddy koy (alan adın sunucuya yönlendirilmiş olmalı). `/etc/caddy/Caddyfile`:
+```
+destek.alanadin.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+Caddy sertifikayı kendisi alır. Sonra mağaza sitene balonu ekle: panelde **Siparişler → Mağaza entegrasyonu** kutusundaki `<script>` satırı.
+
+## Seçenek B: platform (Fly.io, Railway, Render vb.)
+- `Dockerfile`'ı kullanmasını söyle, `GROQ_API_KEY` ve `INVITE_CODE`'u ortam değişkeni olarak gir.
+- Kalıcı diski **`/data`** yoluna bağla.
+- Platformun verdiği `https://...` adresi her şey için yeterli; ayrıca HTTPS kurman gerekmez.
+- Fiyat ve ücretsiz katman koşulları sık değişir; seçmeden önce platformun güncel sayfasına bak.
+
+## Yedek
+Günde bir kez (sunucuda cron ile):
+```sh
+docker exec vetri python -c "import sqlite3; s=sqlite3.connect('/data/data.db'); d=sqlite3.connect('/data/yedek.db'); s.backup(d)"
+docker cp vetri:/data/yedek.db ./yedek-$(date +%F).db
+```
+
+## Güncelleme
+Yeni zip'i çıkar, `docker build -t vetri-desk .`, ardından `docker rm -f vetri` ve yukarıdaki `docker run` komutunu tekrarla. Veri `vetri-data` diskinde kalır.
+
+## Sağlık kontrolü
+`GET /api/health` → `{"ok": true}`
