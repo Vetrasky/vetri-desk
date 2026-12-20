@@ -4,3 +4,4 @@ httpx
 python-multipart
 pypdf
 python-dotenv
+psycopg[binary,pool]

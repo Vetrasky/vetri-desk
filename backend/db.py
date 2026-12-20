@@ -1,10 +1,26 @@
-"""SQLite: tablolar ve iki küçük yardımcı."""
+"""Veritabanı: varsayılan SQLite (tek dosya); DATABASE_URL=postgresql://... verilirse PostgreSQL.
+Sorgular SQLite söz diziminde yazılır (? yer tutucu, COLLATE NOCASE); PostgreSQL'e çalışırken çevrilir."""
 import os
+import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
+URL = os.getenv("DATABASE_URL", "")
+IS_PG = URL.startswith(("postgres://", "postgresql://"))
 PATH = os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data.db"))
+ID_TABLES = {"users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps"}  # id sütunlu tablolar
+INT64 = 2 ** 63 - 1
+
+if IS_PG:
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    IntegrityError = psycopg.IntegrityError
+    _pool = None
+else:
+    IntegrityError = sqlite3.IntegrityError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
@@ -60,26 +76,108 @@ COLUMNS = (
 
 
 def connect():
+    """Yalnızca SQLite (testler ve geçiş aracı için)."""
     con = sqlite3.connect(PATH, timeout=10)
     con.row_factory = sqlite3.Row
     return con
 
 
+def _pool_get():
+    global _pool
+    if _pool is None:
+        _pool = ConnectionPool(URL, min_size=1, max_size=int(os.getenv("DB_POOL", "10")), kwargs={"row_factory": dict_row}, open=True)
+    return _pool
+
+
+_NOCASE = re.compile(r"(\w+(?:\.\w+)?)=\? COLLATE NOCASE")
+_PARAM = re.compile(r"\?(\d+)?")
+
+
+def _clean(a):
+    if isinstance(a, bool):
+        return int(a)
+    if isinstance(a, int) and abs(a) > INT64:
+        return -1  # sığmayan sayı hiçbir kayıtla eşleşmez; veritabanı hatası (500) yerine "bulunamadı" olur
+    if isinstance(a, str):
+        return a.replace("\x00", "")  # PostgreSQL metin alanlarında NUL kabul etmez
+    return a
+
+
+def _pg(sql, args):
+    """SQLite söz dizimini PostgreSQL'e çevirir: ?, ?N yer tutucuları ve COLLATE NOCASE."""
+    sql = _NOCASE.sub(r"lower(\1)=lower(?)", sql).replace("%", "%%")
+    out, i = [], 0
+
+    def sub(m):
+        nonlocal i
+        if m.group(1):
+            out.append(args[int(m.group(1)) - 1])
+        else:
+            out.append(args[i])
+            i += 1
+        return "%s"
+    return _PARAM.sub(sub, sql), out
+
+
+class Tx:
+    """Tek işlem içinde sorgu çalıştırır (query / run); with db.tx() as t: ... biçiminde kullanılır."""
+
+    def __init__(self, con):
+        self.con = con
+
+    def _exec(self, sql, args):
+        args = [_clean(a) for a in args]
+        if IS_PG:
+            sql, args = _pg(sql, args)
+            return self.con.execute(sql, args)
+        return self.con.execute(sql.replace(" FOR UPDATE", ""), args)  # SQLite satır kilidi bilmez; BEGIN IMMEDIATE tüm yazmayı kilitler
+
+    def query(self, sql, *args):
+        return [dict(r) for r in self._exec(sql, args).fetchall()]
+
+    def run(self, sql, *args):
+        """INSERT için yeni satırın id'sini, diğerleri için etkilenen satır sayısını verir."""
+        insert = sql.lstrip().upper().startswith("INSERT")
+        if insert and IS_PG:
+            table = re.match(r"\s*INSERT\s+INTO\s+(\w+)", sql, re.I).group(1)
+            if table in ID_TABLES:
+                return self._exec(sql + " RETURNING id", args).fetchone()["id"]
+        cur = self._exec(sql, args)
+        return cur.lastrowid if insert and not IS_PG else cur.rowcount
+
+
+@contextmanager
+def tx(immediate=False):
+    """Bir işlem: hata olursa tamamı geri alınır. immediate=True SQLite'ta yazma kilidini baştan alır (PostgreSQL'de FOR UPDATE kullan)."""
+    if IS_PG:
+        with _pool_get().connection() as con:
+            yield Tx(con)
+    else:
+        with closing(connect()) as con, con:
+            if immediate:
+                con.execute("BEGIN IMMEDIATE")
+            yield Tx(con)
+
+
 def init():
-    with closing(connect()) as con:
-        con.executescript(SCHEMA)
-        for table, col, decl in COLUMNS:
-            if col not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
-                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-        con.commit()
+    with tx() as t:
+        if IS_PG:
+            t.con.execute("SELECT pg_advisory_xact_lock(7001)")  # birden çok süreç aynı anda kurulum yapmasın
+            t.con.execute(re.sub(r"\bBLOB\b", "BYTEA", re.sub(r"\bREAL\b", "DOUBLE PRECISION", SCHEMA.replace("INTEGER PRIMARY KEY", "BIGSERIAL PRIMARY KEY"))))
+            for table, col, decl in COLUMNS:
+                t.con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {decl}")
+        else:
+            t.con.executescript(SCHEMA)
+            for table, col, decl in COLUMNS:
+                if col not in [r["name"] for r in t.con.execute(f"PRAGMA table_info({table})")]:
+                    t.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def query(sql, *args):
-    with closing(connect()) as con:
-        return [dict(r) for r in con.execute(sql, args)]
+    with tx() as t:
+        return t.query(sql, *args)
 
 
 def run(sql, *args):
-    with closing(connect()) as con, con:
-        cur = con.execute(sql, args)
-        return cur.lastrowid if sql.lstrip().upper().startswith("INSERT") else cur.rowcount
+    with tx() as t:
+        return t.run(sql, *args)

@@ -26,6 +26,9 @@ def clean(monkeypatch):
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
     for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps"):
         db.run(f"DELETE FROM {t}")
+    if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
+        for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps"):
+            db.run(f"ALTER SEQUENCE {t}_id_seq RESTART")
 
 
 def fake(monkeypatch, **over):
@@ -191,6 +194,15 @@ def test_action_applies_once(monkeypatch):
     assert c.post(f"/api/tickets/{t['id']}/action").json()["action"]["applied"]
     assert c.get("/api/orders").json()[0]["refunded"] == 1450
     assert c.post(f"/api/tickets/{t['id']}/action").status_code == 409
+
+
+def test_parallel_action_applies_once(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    c, t = with_order(monkeypatch)
+    with ThreadPoolExecutor(8) as ex:
+        codes = list(ex.map(lambda _: c.post(f"/api/tickets/{t['id']}/action").status_code, range(8)))
+    assert sorted(codes) == [200] + [409] * 7
+    assert c.get("/api/orders").json()[0]["refunded"] == 1450
 
 
 def test_cannot_refund_same_order_twice(monkeypatch):
@@ -615,6 +627,7 @@ def test_security_headers_and_health():
     assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"
 
 
+@pytest.mark.skipif(db.IS_PG, reason="SQLite dosya geçişi")
 def test_old_database_is_migrated(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "PATH", str(tmp_path / "old.db"))
     with db.connect() as con:
@@ -970,7 +983,9 @@ def test_ticket_chat_never_crosses_tenants_when_chat_ids_are_reused(monkeypatch)
     b = client("veli")
     tk_b = b.get("/api/me").json()["portal"]
     key = say(tk_b, "gizli mesaj").json()["key"]
-    db.run("UPDATE chats SET id=? WHERE key=?", t["chat_id"], key)  # kimlik yeniden kullanıldı
+    old = db.query("SELECT id FROM chats WHERE key=?", key)[0]["id"]
+    db.run("UPDATE chats SET id=? WHERE key=?", t["chat_id"], key)  # kimlik yeniden kullanıldı (SQLite'ta zaten olur)
+    db.run("UPDATE chat_msgs SET chat_id=? WHERE chat_id=?", t["chat_id"], old)
     assert a.get(f"/api/tickets/{t['id']}/chat").json() == []
     a.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "A'dan cevap"})
     assert [m["role"] for m in TestClient(main.app).get(f"/api/c/{tk_b}/chat/{key}").json()["messages"]] == ["customer", "bot"]
@@ -1504,3 +1519,24 @@ def test_admin_resets_member_two_factor(clock):
 def test_enable_requires_setup_first():
     c = client("ali")
     assert c.post("/api/2fa/enable", json={"code": "123456"}).status_code == 409
+
+
+@pytest.mark.skipif(not db.IS_PG, reason="PostgreSQL gerekir")
+def test_sqlite_to_postgres_copy(tmp_path):
+    import sqlite3
+    from backend import sqlite_to_postgres as tool
+    path = str(tmp_path / "eski.db")
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, salt BLOB, pw BLOB, portal TEXT, apikey TEXT, org INTEGER, role TEXT, eskikolon TEXT);
+        CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, no TEXT, customer TEXT, product TEXT, status TEXT, amount INTEGER, refunded INTEGER, voucher INTEGER, email TEXT);
+        INSERT INTO users VALUES(7,'ali',x'0102',x'0304','p1',NULL,NULL,'admin','x');
+        INSERT INTO orders VALUES(3,7,'VT-1','a','b','c',50,0,0,'a@b.c');""")
+    con.commit()
+    con.close()
+    assert tool.copy(path) == {"users": 1, "orders": 1}
+    assert db.query("SELECT id, username, portal FROM users") == [{"id": 7, "username": "ali", "portal": "p1"}]
+    assert bytes(db.query("SELECT salt FROM users")[0]["salt"]) == b"\x01\x02"
+    assert db.run("INSERT INTO orders(user_id,no,customer,product,status,amount) VALUES(7,'VT-2','a','b','c',5)") == 4  # sıra numarası devam eder
+    with pytest.raises(SystemExit):
+        tool.copy(path)  # dolu hedefe ikinci kopya reddedilir

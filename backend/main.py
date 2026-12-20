@@ -8,10 +8,8 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import time
 from collections import Counter
-from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
@@ -348,15 +346,17 @@ def _tag(email):
     return "müşteri#" + hashlib.sha256(email.encode()).hexdigest()[:10]
 
 
+CHATS_OF = "SELECT id FROM chats WHERE user_id=? AND email=?"
+
+
 @app.get("/api/customers/export")
 def customer_export(email: str, w: dict = Depends(admin)):
     """KVKK/GDPR erişim hakkı: bir müşterinin bu işletmedeki tüm verisi."""
     uid, email = w["org"], _email(email)
     chats = db.query("SELECT id, created FROM chats WHERE user_id=? AND email=?", uid, email)
-    marks = ",".join("?" * len(chats))
     core.audit(uid, w["username"], "customer.export", _tag(email))
-    tickets = db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))",
-                       uid, email, *[c["id"] for c in chats])
+    tickets = db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))",
+                       uid, email, uid, email)
     for t in tickets:
         t["notes"] = db.query("SELECT author, text, ts FROM notes WHERE ticket_id=? AND user_id=? ORDER BY id", t["id"], uid)
     return {"email": email,
@@ -369,19 +369,16 @@ def customer_export(email: str, w: dict = Depends(admin)):
 def customer_delete(email: str, w: dict = Depends(admin)):
     """KVKK/GDPR silme hakkı: müşterinin sipariş, sohbet, ticket ve oturumları silinir. Denetim kaydına yalnızca sayılar yazılır."""
     uid, email = w["org"], _email(email)
-    with closing(db.connect()) as con, con:
-        ids = [r["id"] for r in con.execute("SELECT id FROM chats WHERE user_id=? AND email=?", (uid, email))]
-        marks = ",".join("?" * len(ids))
-        messages = con.execute(f"DELETE FROM chat_msgs WHERE chat_id IN ({marks})", ids).rowcount if ids else 0
-        con.execute("DELETE FROM chats WHERE user_id=? AND email=?", (uid, email))
-        tids = [r["id"] for r in con.execute(f"SELECT id FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))", (uid, email, *ids))]
-        if tids:
-            con.execute(f"DELETE FROM notes WHERE user_id=? AND ticket_id IN ({','.join('?' * len(tids))})", (uid, *tids))
-        tickets = con.execute(f"DELETE FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))", (uid, email, *ids)).rowcount
-        orders = con.execute("DELETE FROM orders WHERE user_id=? AND email=?", (uid, email)).rowcount
-        con.execute("DELETE FROM cust_sessions WHERE user_id=? AND email=?", (uid, email))
-        con.execute("DELETE FROM otps WHERE user_id=? AND email=?", (uid, email))
-    out = {"orders": orders, "tickets": tickets, "chats": len(ids), "messages": messages}
+    tix = f"SELECT id FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))"
+    with db.tx() as t:  # sıra önemli: ticket ve mesajlar, bağlı oldukları sohbetler silinmeden önce bulunur
+        t.run(f"DELETE FROM notes WHERE user_id=? AND ticket_id IN ({tix})", uid, uid, email, uid, email)
+        tickets = t.run(f"DELETE FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))", uid, email, uid, email)
+        messages = t.run(f"DELETE FROM chat_msgs WHERE chat_id IN ({CHATS_OF})", uid, email)
+        chats = t.run("DELETE FROM chats WHERE user_id=? AND email=?", uid, email)
+        orders = t.run("DELETE FROM orders WHERE user_id=? AND email=?", uid, email)
+        t.run("DELETE FROM cust_sessions WHERE user_id=? AND email=?", uid, email)
+        t.run("DELETE FROM otps WHERE user_id=? AND email=?", uid, email)
+    out = {"orders": orders, "tickets": tickets, "chats": chats, "messages": messages}
     core.audit(uid, w["username"], "customer.delete", f"{_tag(email)} " + json.dumps(out))
     return out
 
@@ -510,7 +507,7 @@ def _add_order(uid, o):
     try:
         db.run("INSERT INTO orders(user_id,no,customer,email,product,status,amount) VALUES(?,?,?,?,?,?,?)",
                uid, o.no, o.customer, o.email, o.product, o.status, o.amount)
-    except sqlite3.IntegrityError:
+    except db.IntegrityError:
         raise HTTPException(409, "Bu sipariş numarası zaten var.")
 
 
@@ -575,19 +572,18 @@ def delete_order(oid: int, w: dict = Depends(admin)):
 def apply_action(tid: int, w: dict = Depends(admin)):
     uid = w["org"]
     _one(tid, uid)
-    with closing(db.connect()) as con, con:
-        con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT action FROM tickets WHERE id=? AND status='acik'", (tid,)).fetchone()
-        act = json.loads(row["action"]) if row and row["action"] else None
+    with db.tx(immediate=True) as t:
+        rows = t.query("SELECT action FROM tickets WHERE id=? AND status='acik' FOR UPDATE", tid)
+        act = json.loads(rows[0]["action"]) if rows and rows[0]["action"] else None
         if not act or act["applied"]:
             raise HTTPException(409, "Uygulanacak aksiyon yok.")
         if act["type"] == "iade":
-            sql, args = "UPDATE orders SET refunded=refunded+?1 WHERE user_id=?2 AND no=?3 AND refunded+?1<=amount", ()
+            sql = "UPDATE orders SET refunded=refunded+?1 WHERE user_id=?2 AND no=?3 AND refunded+?1<=amount"
         else:
-            sql, args = "UPDATE orders SET voucher=?1 WHERE user_id=?2 AND no=?3 AND voucher=0", ()
-        if not con.execute(sql, (act["amount"], uid, act["order"], *args)).rowcount:
+            sql = "UPDATE orders SET voucher=?1 WHERE user_id=?2 AND no=?3 AND voucher=0"
+        if not t.run(sql, act["amount"], uid, act["order"]):
             raise HTTPException(409, "Sipariş bulunamadı ya da bu işlem daha önce yapılmış.")
-        con.execute("UPDATE tickets SET action=? WHERE id=?", (json.dumps({**act, "applied": True}), tid))
+        t.run("UPDATE tickets SET action=? WHERE id=?", json.dumps({**act, "applied": True}), tid)
     core.audit(uid, w["username"], "action.apply", f"#{tid} {act['type']} {act['order']} {act['amount']} TL")
     return _one(tid, uid)
 

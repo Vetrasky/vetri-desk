@@ -30,7 +30,8 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 ## Kod haritası (bu sırayla oku)
 | Dosya | Ne yapar |
 |---|---|
-| `backend/db.py` | Veritabanı tabloları |
+| `backend/db.py` | Veritabanı: tablolar, SQLite / PostgreSQL (`DATABASE_URL`) ortak katmanı |
+| `backend/sqlite_to_postgres.py` | Eski SQLite verisini PostgreSQL'e kopyalar |
 | `backend/core.py` | Ticket analizi, sipariş kaydı (panel ve sohbet ortak) |
 | `backend/customer.py` | Müşteri girişi, sohbet botu, mağaza API'si |
 | `backend/guard.py` | Giriş / mesaj hız sınırı |

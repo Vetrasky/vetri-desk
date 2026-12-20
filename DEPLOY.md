@@ -3,7 +3,7 @@
 Amaç: müşterilerin linke her yerden girebilmesi. Gerekenler: Docker çalıştırabilen bir sunucu (VPS) ya da kalıcı disk (volume) veren bir platform.
 
 ## Önce bilmen gerekenler
-- **Veri tek bir dosyada** (`/data/data.db`). Disk kalıcı değilse her yeniden başlatmada sipariş, ticket ve sohbetler silinir. Ücretsiz katmanlarda çoğu zaman disk kalıcı olmaz; platformun "persistent volume / disk" özelliğini ve `/data` yoluna bağlanabildiğini kontrol et.
+- **Veri varsayılan olarak tek bir dosyada** (`/data/data.db`; PostgreSQL için aşağıdaki bölüme bak). Disk kalıcı değilse her yeniden başlatmada sipariş, ticket ve sohbetler silinir. Ücretsiz katmanlarda çoğu zaman disk kalıcı olmaz; platformun "persistent volume / disk" özelliğini ve `/data` yoluna bağlanabildiğini kontrol et.
 - **Groq limiti:** ücretsiz planda günde yaklaşık 1000 istek var. Bir sohbet mesajı 1-3 istek harcar; yani günde birkaç yüz müşteri mesajı. Gerçek müşteri trafiğinde ücretli plan gerekir.
 - **`INVITE_CODE` mutlaka koy.** Yoksa internetteki herkes kayıt olup Groq kotanı kullanabilir.
 - Müşteri e-postaları kişisel veridir (KVKK). Yalnızca gerekeni sakla, yedeği korumalı tut.
@@ -42,7 +42,7 @@ ufw default deny incoming && ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 4
 - Güvenlik duvarı bellekte çalışır, yeniden başlatınca sayaçlar sıfırlanır; tek süreç içindir.
 
 ## Bu sürümün sınırları (büyük kurumsal kullanım için)
-- **Veritabanı SQLite (tek dosya):** tek sunucuda küçük-orta trafik için yeterli; çok sunuculu ya da çok yüksek trafik için PostgreSQL'e geçmek gerekir. Henüz yapılmadı.
+- **Veritabanı:** varsayılan SQLite (tek sunucu, küçük-orta trafik). Daha fazlası için `DATABASE_URL` ile PostgreSQL (aşağıda). Uygulama içi güvenlik duvarının sayaçları süreç başına tutulur: birden çok süreç/sunucu çalıştırırsan IP başına sınır süreç sayısı kadar gevşer (giriş ve mesaj sınırları ise veritabanında, ortaktır).
 - **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). Zorunlu kılma ayarı yok. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. SSO (Google/Microsoft) yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "şifremi unuttum" e-postası yok.
 - **Müşteri girişi:** SMTP tanımlıysa e-postaya gelen 6 haneli kodla giriş açılır (`SMTP_*` değişkenleri, `.env.example`). `OTP_ONLY=1` ile sipariş no + e-posta girişi tamamen kapatılır; kapatmazsan sipariş numarası tahmin edilebilen mağazalarda zayıf kalır. Gerçek bir SMTP sunucusuyla henüz denenmedi, yalnızca sahte sunucuyla.
 - Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
@@ -69,7 +69,16 @@ Caddy sertifikayı kendisi alır. Sonra mağaza sitene balonu ekle: panelde **Si
 - Platformun verdiği `https://...` adresi her şey için yeterli; ayrıca HTTPS kurman gerekmez.
 - Fiyat ve ücretsiz katman koşulları sık değişir; seçmeden önce platformun güncel sayfasına bak.
 
-## Yedek
+## PostgreSQL (isteğe bağlı)
+`DATABASE_URL=postgresql://kullanici:sifre@sunucu:5432/vetri` tanımlarsan uygulama SQLite yerine PostgreSQL kullanır (tablolar ilk açılışta oluşur; veritabanını UTF8 kodlamasıyla oluştur). Havuz boyutu: `DB_POOL` (varsayılan 10). Dosya yolu (`DB_PATH`) o zaman kullanılmaz.
+
+Mevcut SQLite verisini taşımak için (hedef veritabanı boş olmalı):
+```sh
+DATABASE_URL=postgresql://... python -m backend.sqlite_to_postgres data.db
+```
+Docker ile birlikte PostgreSQL başlatan örnek: `docker-compose.yml` (`docker compose up -d`; önce içindeki şifreyi değiştir; bu dosya yazarın ortamında denenemedi, uygulama PostgreSQL 16'ya karşı test edildi). Yedek: `pg_dump`. Testi PostgreSQL ile çalıştırmak: `DATABASE_URL=... pytest backend`.
+
+## Yedek (SQLite)
 Günde bir kez (sunucuda cron ile):
 ```sh
 docker exec vetri python -c "import sqlite3; s=sqlite3.connect('/data/data.db'); d=sqlite3.connect('/data/yedek.db'); s.backup(d)"
