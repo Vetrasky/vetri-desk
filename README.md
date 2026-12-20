@@ -20,7 +20,8 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 - Sipariş varsa iade / hediye çeki önerilir; yalnızca sen onaylayınca uygulama veritabanındaki siparişe işlenir (gerçek ödeme yapmaz).
 - Siparişler mağaza sisteminden **API** ile (`/api/v1/orders`) ya da **CSV** ile gelir (Siparişler → Mağaza entegrasyonu).
 - Aynı konuda 24 saatte 3+ açık ticket: toplu sorun alarmı. Kritik ticket gelince ses + maskot uyarısı.
-- **Ekip:** yönetici ve temsilci rolleri, denetim kaydı, müşteri verisini indirme / silme (KVKK).
+- **Ekip:** yönetici ve temsilci rolleri, ticket atama, ekibe özel iç not, şifre değiştirme / sıfırlama, denetim kaydı, müşteri verisini indirme / silme (KVKK).
+- **Müşteri:** e-posta koduyla giriş (SMTP varsa), çözülen talebe 1-5 puan; Dashboard'da memnuniyet ortalaması.
 - Müşteri, sipariş no + e-postasıyla başka cihazdan girince önceki taleplerini "Taleplerim" listesinde görür.
 - Dashboard, haftalık rapor, 100 mesajlık doğruluk testi, sesle / ekran görüntüsüyle ticket, V.E.T.R.I. asistanı.
 
@@ -32,7 +33,9 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 | `backend/db.py` | Veritabanı tabloları |
 | `backend/core.py` | Ticket analizi, sipariş kaydı (panel ve sohbet ortak) |
 | `backend/customer.py` | Müşteri girişi, sohbet botu, mağaza API'si |
-| `backend/guard.py` | Hız sınırı |
+| `backend/guard.py` | Giriş / mesaj hız sınırı |
+| `backend/shield.py` | Uygulama içi güvenlik duvarı: istek sınırı, otomatik yasak, gövde boyutu |
+| `backend/mail.py` | E-posta (SMTP) gönderimi |
 | `backend/rag.py` | Belgeyi parçalar, mesaja en yakın parçaları bulur |
 | `backend/ai.py` | Promptlar ve Groq çağrıları |
 | `backend/main.py` | API uçları, giriş sistemi |
@@ -43,7 +46,7 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 | `frontend/src/Portal.jsx` | Müşteri sohbet sayfası |
 | `frontend/src/TicketChat.jsx`, `Integration.jsx` | Panelde müşteri / sohbet geçmişi, mağaza entegrasyonu |
 | `frontend/public/widget.js` | Mağaza sitesine eklenen sohbet balonu |
-| `frontend/src/Admin.jsx` | Yönetim sekmesi: ekip, denetim kaydı, müşteri verisi |
+| `frontend/src/Admin.jsx`, `Triage.jsx`, `Account.jsx` | Yönetim sekmesi; atama + iç not; Hesabım (şifre) |
 | `frontend/public/demo-magaza.html` | Balonu denemek için örnek mağaza sayfası |
 | `frontend/src/Extras.jsx` | Siparişler, aksiyon, doğruluk testi, bildirim |
 

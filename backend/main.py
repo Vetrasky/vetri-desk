@@ -24,15 +24,20 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, rag, seed  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, rag, seed, shield  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
-app = FastAPI(title="V.E.T.R.I. Desk")
+DOCS = os.getenv("API_DOCS") == "1"  # API şeması ve /docs yalnızca isteyince açılır (geliştirme)
+app = FastAPI(title="V.E.T.R.I. Desk", docs_url="/docs" if DOCS else None, redoc_url=None, openapi_url="/openapi.json" if DOCS else None)
 
 ORDER = {"kritik": 0, "yuksek": 1, "orta": 2, "dusuk": 3}
 MAX_UPLOAD = 15 * 1024 * 1024
 ORDER_FIELDS = ("no", "customer", "email", "product", "status", "amount")
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'")
 
 
 @app.middleware("http")
@@ -40,6 +45,9 @@ async def security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = CSP
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -56,10 +64,18 @@ def config():
 
 
 # ---------- auth ----------
+NAME = r"^[A-Za-z0-9ğüşöçıİĞÜŞÖÇ._\-]{3,40}$"  # Latin + Türkçe harf, rakam, . _ - : kiril benzeri harf, boşluk ve görünmez karakter yok
+
+
 class Login(BaseModel):
     username: str = Field(min_length=3, max_length=40)
-    password: str = Field(min_length=6, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
     invite: str = Field("", max_length=100)
+
+
+class Register(Login):
+    username: str = Field(pattern=NAME)
+    password: str = Field(min_length=8, max_length=200)
 
 
 def _hash(password, salt):
@@ -68,7 +84,7 @@ def _hash(password, salt):
 
 def _start_session(request, response, user_id):
     token = secrets.token_urlsafe(32)
-    db.run("INSERT INTO sessions VALUES(?,?,?)", token, user_id, time.time() + 7 * 86400)
+    db.run("INSERT INTO sessions VALUES(?,?,?)", core.digest(token), user_id, time.time() + 7 * 86400)
     response.set_cookie("session", token, httponly=True, samesite="strict", max_age=7 * 86400,
                         secure=request.url.scheme == "https")
 
@@ -76,7 +92,7 @@ def _start_session(request, response, user_id):
 def who(session: str | None = Cookie(None)) -> dict:
     """Oturumun sahibi: org = verilerin ait olduğu işletme (ekip üyeleri için işletme sahibinin kimliği)."""
     rows = db.query("""SELECT u.id, u.username, u.role, COALESCE(u.org, u.id) AS org FROM sessions s
-                       JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?""", session or "", time.time())
+                       JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?""", core.digest(session), time.time())
     if not rows:
         raise HTTPException(401, "Giriş yapmalısın.")
     return rows[0]
@@ -92,14 +108,38 @@ def admin(w: dict = Depends(who)) -> dict:
     return w
 
 
+def _set_password(uid, password):
+    salt = secrets.token_bytes(16)
+    db.run("UPDATE users SET salt=?, pw=? WHERE id=?", salt, _hash(password, salt), uid)
+
+
+class PwChange(BaseModel):
+    old: str = Field(min_length=1, max_length=200)
+    new: str = Field(min_length=8, max_length=200)
+
+
+@app.post("/api/password")
+def password_change(body: PwChange, w: dict = Depends(who), session: str | None = Cookie(None)):
+    key = f"pw:{w['id']}"
+    guard.check(key, 10, 900)
+    row = db.query("SELECT salt, pw FROM users WHERE id=?", w["id"])[0]
+    if not hmac.compare_digest(row["pw"], _hash(body.old, row["salt"])):
+        guard.hit(key)
+        raise HTTPException(401, "Mevcut şifre hatalı.")
+    _set_password(w["id"], body.new)
+    db.run("DELETE FROM sessions WHERE user_id=? AND token!=?", w["id"], core.digest(session))  # diğer cihazların oturumu kapanır
+    core.audit(w["org"], w["username"], "password.change")
+    return {"ok": True}
+
+
 @app.post("/api/register")
-def register(body: Login, request: Request, response: Response):
+def register(body: Register, request: Request, response: Response):
     guard.check(f"register:{guard.ip(request)}", 20, 3600)
     guard.hit(f"register:{guard.ip(request)}")
     code = os.getenv("INVITE_CODE")
     if code and not hmac.compare_digest(body.invite.encode(), code.encode()):
         raise HTTPException(403, "Davet kodu hatalı.")
-    if db.query("SELECT 1 FROM users WHERE username=?", body.username):
+    if db.query("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", body.username):
         raise HTTPException(409, "Bu kullanıcı adı alınmış.")
     salt = secrets.token_bytes(16)
     uid = db.run("INSERT INTO users(username,salt,pw) VALUES(?,?,?)", body.username, salt, _hash(body.password, salt))
@@ -112,8 +152,10 @@ def login(body: Login, request: Request, response: Response):
     keys = [f"agent:{guard.ip(request)}:{body.username.lower()}", f"agent:{guard.ip(request)}"]  # kullanıcı başına ve IP başına
     for key, limit in zip(keys, (10, 30)):
         guard.check(key, limit, 900)
-    rows = db.query("SELECT * FROM users WHERE username=?", body.username)
-    if not rows or not hmac.compare_digest(rows[0]["pw"], _hash(body.password, rows[0]["salt"])):
+    rows = db.query("SELECT * FROM users WHERE username=? COLLATE NOCASE", body.username)
+    # kullanıcı yoksa da aynı maliyetli hesabı yap: yanıt süresinden kullanıcı adı anlaşılmasın
+    stored, salt = (rows[0]["pw"], rows[0]["salt"]) if rows else (b"", b"\0" * 16)
+    if not hmac.compare_digest(stored, _hash(body.password, salt)) or not rows:
         for key in keys:
             guard.hit(key)
         raise HTTPException(401, "Kullanıcı adı veya şifre hatalı.")
@@ -124,7 +166,7 @@ def login(body: Login, request: Request, response: Response):
 
 @app.post("/api/logout")
 def logout(response: Response, session: str | None = Cookie(None)):
-    db.run("DELETE FROM sessions WHERE token=?", session or "")
+    db.run("DELETE FROM sessions WHERE token=?", core.digest(session))
     response.delete_cookie("session")
     return {"ok": True}
 
@@ -135,7 +177,7 @@ def me(w: dict = Depends(who)):
     db.run("UPDATE users SET portal=? WHERE id=? AND portal IS NULL", secrets.token_urlsafe(12), org)
     db.run("UPDATE users SET apikey=? WHERE id=? AND apikey IS NULL", secrets.token_urlsafe(24), org)
     biz = db.query("SELECT username, portal, apikey FROM users WHERE id=?", org)[0]
-    return {"username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
+    return {"id": w["id"], "username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
 
 
@@ -149,8 +191,8 @@ def rotate_key(w: dict = Depends(admin)):
 
 # ---------- ekip, denetim kaydı, müşteri verisi (yalnızca yönetici) ----------
 class Member(BaseModel):
-    username: str = Field(min_length=3, max_length=40)
-    password: str = Field(min_length=6, max_length=200)
+    username: str = Field(pattern=NAME)
+    password: str = Field(min_length=8, max_length=200)
     role: Literal["admin", "agent"]
 
 
@@ -161,7 +203,7 @@ def team_list(w: dict = Depends(admin)):
 
 @app.post("/api/team")
 def team_add(body: Member, w: dict = Depends(admin)):
-    if db.query("SELECT 1 FROM users WHERE username=?", body.username):
+    if db.query("SELECT 1 FROM users WHERE username=? COLLATE NOCASE", body.username):
         raise HTTPException(409, "Bu kullanıcı adı alınmış.")
     salt = secrets.token_bytes(16)
     db.run("INSERT INTO users(username,salt,pw,org,role) VALUES(?,?,?,?,?)",
@@ -178,8 +220,26 @@ def team_remove(mid: int, w: dict = Depends(admin)):
     if mid == w["id"]:
         raise HTTPException(409, "Kendini silemezsin.")
     db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    db.run("UPDATE tickets SET assignee=NULL WHERE assignee=? AND user_id=?", mid, w["org"])
     db.run("DELETE FROM users WHERE id=?", mid)
     core.audit(w["org"], w["username"], "team.remove", rows[0]["username"])
+    return {"ok": True}
+
+
+class PwReset(BaseModel):
+    password: str = Field(min_length=8, max_length=200)
+
+
+@app.post("/api/team/{mid}/password")
+def team_password(mid: int, body: PwReset, w: dict = Depends(admin)):
+    rows = db.query("SELECT username FROM users WHERE id=? AND org=?", mid, w["org"])
+    if not rows:
+        raise HTTPException(404, "Ekip üyesi bulunamadı.")
+    if mid == w["id"]:
+        raise HTTPException(409, "Kendi şifreni Hesabım sekmesinden değiştir.")
+    _set_password(mid, body.password)
+    db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    core.audit(w["org"], w["username"], "password.reset", rows[0]["username"])
     return {"ok": True}
 
 
@@ -207,10 +267,13 @@ def customer_export(email: str, w: dict = Depends(admin)):
     chats = db.query("SELECT id, created FROM chats WHERE user_id=? AND email=?", uid, email)
     marks = ",".join("?" * len(chats))
     core.audit(uid, w["username"], "customer.export", _tag(email))
+    tickets = db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))",
+                       uid, email, *[c["id"] for c in chats])
+    for t in tickets:
+        t["notes"] = db.query("SELECT author, text, ts FROM notes WHERE ticket_id=? AND user_id=? ORDER BY id", t["id"], uid)
     return {"email": email,
             "orders": db.query("SELECT no, customer, product, status, amount, refunded, voucher FROM orders WHERE user_id=? AND email=?", uid, email),
-            "tickets": db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))",
-                                uid, email, *[c["id"] for c in chats]),
+            "tickets": tickets,
             "chats": [{"created": c["created"], "messages": core.chat_msgs(c["id"])} for c in chats]}
 
 
@@ -223,9 +286,13 @@ def customer_delete(email: str, w: dict = Depends(admin)):
         marks = ",".join("?" * len(ids))
         messages = con.execute(f"DELETE FROM chat_msgs WHERE chat_id IN ({marks})", ids).rowcount if ids else 0
         con.execute("DELETE FROM chats WHERE user_id=? AND email=?", (uid, email))
+        tids = [r["id"] for r in con.execute(f"SELECT id FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))", (uid, email, *ids))]
+        if tids:
+            con.execute(f"DELETE FROM notes WHERE user_id=? AND ticket_id IN ({','.join('?' * len(tids))})", (uid, *tids))
         tickets = con.execute(f"DELETE FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({marks}))", (uid, email, *ids)).rowcount
         orders = con.execute("DELETE FROM orders WHERE user_id=? AND email=?", (uid, email)).rowcount
         con.execute("DELETE FROM cust_sessions WHERE user_id=? AND email=?", (uid, email))
+        con.execute("DELETE FROM otps WHERE user_id=? AND email=?", (uid, email))
     out = {"orders": orders, "tickets": tickets, "chats": len(ids), "messages": messages}
     core.audit(uid, w["username"], "customer.delete", f"{_tag(email)} " + json.dumps(out))
     return out
@@ -242,8 +309,11 @@ def _own_chat(t, uid):
     return bool(t["chat_id"]) and bool(db.query("SELECT 1 FROM chats WHERE id=? AND user_id=?", t["chat_id"], uid))
 
 
+TICKETS = "SELECT t.*, (SELECT username FROM users WHERE id=t.assignee) AS assignee_name FROM tickets t"
+
+
 def _one(tid, uid):
-    rows = db.query("SELECT * FROM tickets WHERE id=? AND user_id=?", tid, uid)
+    rows = db.query(TICKETS + " WHERE t.id=? AND t.user_id=?", tid, uid)
     if not rows:
         raise HTTPException(404, "Ticket bulunamadı.")
     return _public(rows[0])
@@ -264,7 +334,7 @@ def create_ticket(body: NewTicket, uid: int = Depends(user)):
 
 @app.get("/api/tickets")
 def list_tickets(uid: int = Depends(user)):
-    rows = [_public(t) for t in db.query("SELECT * FROM tickets WHERE user_id=?", uid)]
+    rows = [_public(t) for t in db.query(TICKETS + " WHERE t.user_id=?", uid)]
     return sorted(rows, key=lambda t: (t["status"] != "acik", ORDER[t["urgency"]], t["due"]))
 
 
@@ -272,6 +342,44 @@ def list_tickets(uid: int = Depends(user)):
 def ticket_chat(tid: int, uid: int = Depends(user)):
     t = _one(tid, uid)
     return core.chat_msgs(t["chat_id"]) if _own_chat(t, uid) else []
+
+
+class Assign(BaseModel):
+    user_id: int | None
+
+
+@app.post("/api/tickets/{tid}/assign")
+def assign(tid: int, body: Assign, w: dict = Depends(who)):
+    uid, target = w["org"], body.user_id
+    t = _one(tid, uid)
+    name = None
+    if target is not None:
+        rows = db.query("SELECT username FROM users WHERE id=?1 AND (id=?2 OR org=?2)", target, uid)
+        if not rows:
+            raise HTTPException(404, "Kullanıcı bulunamadı.")
+        name = rows[0]["username"]
+    if w["role"] != "admin" and (target not in (None, w["id"]) or (target is None and t["assignee"] not in (None, w["id"]))):
+        raise HTTPException(403, "Temsilci yalnızca kendi üstüne alabilir ya da kendi işini bırakabilir.")
+    db.run("UPDATE tickets SET assignee=? WHERE id=?", target, tid)
+    core.audit(uid, w["username"], "ticket.assign", f"#{tid} → {name or 'kimse'}")
+    return _one(tid, uid)
+
+
+class NoteIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@app.get("/api/tickets/{tid}/notes")
+def notes(tid: int, uid: int = Depends(user)):
+    _one(tid, uid)
+    return db.query("SELECT author, text, ts FROM notes WHERE ticket_id=? AND user_id=? ORDER BY id", tid, uid)
+
+
+@app.post("/api/tickets/{tid}/notes")
+def add_note(tid: int, body: NoteIn, w: dict = Depends(who)):
+    _one(tid, w["org"])
+    db.run("INSERT INTO notes(user_id,ticket_id,author,text,ts) VALUES(?,?,?,?,?)", w["org"], tid, w["username"], body.text.strip(), time.time())
+    return notes(tid, w["org"])
 
 
 class Resolve(BaseModel):
@@ -293,7 +401,7 @@ def resolve(tid: int, body: Resolve, w: dict = Depends(who)):
 def reopen(tid: int, w: dict = Depends(who)):
     uid = w["org"]
     _one(tid, uid)
-    db.run("UPDATE tickets SET status='acik', resolved=NULL WHERE id=?", tid)
+    db.run("UPDATE tickets SET status='acik', resolved=NULL, rating=NULL WHERE id=?", tid)
     core.audit(uid, w["username"], "ticket.reopen", f"#{tid}")
     return _one(tid, uid)
 
@@ -303,6 +411,7 @@ def delete_ticket(tid: int, w: dict = Depends(admin)):
     uid = w["org"]
     _one(tid, uid)
     core.audit(uid, w["username"], "ticket.delete", f"#{tid}")
+    db.run("DELETE FROM notes WHERE ticket_id=? AND user_id=?", tid, uid)
     db.run("UPDATE chats SET ticket_id=NULL WHERE ticket_id=? AND user_id=?", tid, uid)
     db.run("DELETE FROM tickets WHERE id=?", tid)
     return {"ok": True}
@@ -339,13 +448,16 @@ def import_orders(file: UploadFile, w: dict = Depends(admin)):
     if set(ORDER_FIELDS[1:]) - names:
         raise HTTPException(422, "İlk satır şu sütunları içermeli: " + ", ".join(ORDER_FIELDS[1:]) + " (no sütunu isteğe bağlı)")
     ok, errors = 0, []
-    for line, row in enumerate(itertools.islice(reader, 5000), start=2):
-        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
-        try:
-            core.upsert_order(uid, OrderIn(**{k: row.get(k, "") for k in ORDER_FIELDS}))
-            ok += 1
-        except ValidationError:
-            errors.append(f"Satır {line}: geçersiz değer")
+    try:
+        for line, row in enumerate(itertools.islice(reader, 5000), start=2):
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            try:
+                core.upsert_order(uid, OrderIn(**{k: row.get(k, "") for k in ORDER_FIELDS}))
+                ok += 1
+            except ValidationError:
+                errors.append(f"Satır {line}: geçersiz değer")
+    except csv.Error:
+        raise HTTPException(422, "CSV okunamadı: bir alan çok uzun ya da dosya bozuk.")
     core.audit(uid, w["username"], "order.import", f"{ok} sipariş, {len(errors)} hatalı satır")
     return {"upserted": ok, "errors": errors[:5], "error_count": len(errors)}
 
@@ -466,6 +578,7 @@ def stats(uid: int = Depends(user)):
     now = time.time()
     rows = db.query("SELECT * FROM tickets WHERE user_id=?", uid)
     open_ = [t for t in rows if t["status"] == "acik"]
+    r = [t["rating"] for t in rows if t["rating"]]
     recent = Counter(t["topic"] for t in open_ if t["topic"] and t["created"] > now - 86400)
     return {
         "open": len(open_),
@@ -475,6 +588,7 @@ def stats(uid: int = Depends(user)):
         "urgency": Counter(t["urgency"] for t in open_),
         "category": Counter(t["category"] for t in open_),
         "sentiment": Counter(t["sentiment"] for t in open_),
+        "csat": {"avg": round(sum(r) / len(r), 2) if r else None, "count": len(r)},
         "alarms": [{"topic": k, "count": n} for k, n in recent.most_common() if n >= 3],
     }
 
@@ -512,6 +626,7 @@ def load_seed(w: dict = Depends(admin)):
 
 
 app.include_router(customer.router)
+app.add_middleware(shield.Shield)  # en dışta: önce istek sınırı, yasak ve gövde boyutu kontrol edilir
 
 dist = ROOT / "frontend" / "dist"
 if dist.exists():

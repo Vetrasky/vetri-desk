@@ -1,11 +1,14 @@
 """Müşteri tarafı (sipariş no + e-posta girişi, V.E.T.R.I. sohbeti) ve mağaza sipariş API'si."""
+import hashlib
+import hmac
+import os
 import secrets
 import time
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import ai, core, db, guard
+from . import ai, core, db, guard, mail
 
 router = APIRouter(prefix="/api")
 
@@ -30,8 +33,23 @@ def _customer(owner, token):
     if not token:
         return None
     rows = db.query("SELECT email, customer FROM cust_sessions WHERE token=? AND user_id=? AND expires>?",
-                    token, owner["id"], time.time())
+                    core.digest(token), owner["id"], time.time())
     return rows[0] if rows else None
+
+
+def _session(owner, email, name):
+    token = secrets.token_urlsafe(32)
+    db.run("INSERT INTO cust_sessions VALUES(?,?,?,?,?)", core.digest(token), owner["id"], email, name,
+           time.time() + SESSION_DAYS * 86400)
+    return {"token": token}
+
+
+def _otp_only():
+    return mail.enabled() and os.getenv("OTP_ONLY") == "1"
+
+
+def _code_hash(uid, email, code):
+    return hashlib.sha256(f"{uid}:{email}:{code}".encode()).hexdigest()
 
 
 class CustLogin(BaseModel):
@@ -42,6 +60,8 @@ class CustLogin(BaseModel):
 @router.post("/c/{portal}/login")
 def c_login(portal: str, body: CustLogin, request: Request):
     owner = _owner(portal)
+    if _otp_only():
+        raise HTTPException(403, "Bu işletmede giriş yalnızca e-postaya gelen kodla yapılır.")
     no, email = body.order_no.strip().lower(), body.email.strip().lower()
     keys = [f"login:{owner['id']}:{guard.ip(request)}", f"login:{owner['id']}:{no}", f"login:{owner['id']}:@{email}"]
     for key, limit in zip(keys, (LOGIN_PER_IP, LOGIN_PER_ORDER, LOGIN_PER_EMAIL)):
@@ -52,17 +72,62 @@ def c_login(portal: str, body: CustLogin, request: Request):
         for key in keys:
             guard.hit(key)
         raise HTTPException(401, "Sipariş numarası ve e-posta eşleşmedi.")
-    token = secrets.token_urlsafe(32)
-    db.run("INSERT INTO cust_sessions VALUES(?,?,?,?,?)", token, owner["id"], rows[0]["email"], rows[0]["customer"],
-           time.time() + SESSION_DAYS * 86400)
-    return {"token": token}
+    return _session(owner, rows[0]["email"], rows[0]["customer"])
+
+
+class OtpIn(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+
+
+@router.post("/c/{portal}/otp")
+def c_otp(portal: str, body: OtpIn, request: Request, tasks: BackgroundTasks):
+    """E-postaya tek kullanımlık kod yollar. Adres kayıtlı olsun olmasın aynı cevap döner (kimin müşteri olduğu sızmasın)."""
+    owner = _owner(portal)
+    if not mail.enabled():
+        raise HTTPException(503, "E-posta ile giriş bu işletmede kapalı.")
+    uid, email = owner["id"], body.email.strip().lower()
+    keys = [(f"otp:{uid}:{guard.ip(request)}", 10, 3600), (f"otp:{uid}:@{email}", 3, 900), (f"otp:{uid}", 200, 3600)]
+    for key, limit, window in keys:
+        guard.check(key, limit, window)
+    for key, _, _ in keys:
+        guard.hit(key)
+    if db.query("SELECT 1 FROM orders WHERE user_id=? AND email=? AND email!=''", uid, email):
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        db.run("DELETE FROM otps WHERE user_id=? AND email=?", uid, email)
+        db.run("INSERT INTO otps(user_id,email,code,expires) VALUES(?,?,?,?)", uid, email, _code_hash(uid, email, code), time.time() + 600)
+        tasks.add_task(mail.send, email, f"{owner['username']} doğrulama kodu",
+                       f"Doğrulama kodun: {code}\n10 dakika geçerli. Bunu sen istemediysen bu e-postayı yok say.")
+    return {"ok": True}
+
+
+class OtpVerify(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+@router.post("/c/{portal}/otp/verify")
+def c_otp_verify(portal: str, body: OtpVerify, request: Request):
+    owner = _owner(portal)
+    uid, email = owner["id"], body.email.strip().lower()
+    ipkey = f"otpv:{uid}:{guard.ip(request)}"
+    guard.check(ipkey, 20, 900)
+    row = (db.query("SELECT id, code FROM otps WHERE user_id=? AND email=? AND expires>?", uid, email, time.time()) or [None])[0]
+    # deneme hakkı tek hamlede düşülür: aynı anda yapılan denemeler 5 sınırını aşamaz
+    ok = bool(row and db.run("UPDATE otps SET tries=tries+1 WHERE id=? AND tries<5", row["id"])
+              and hmac.compare_digest(row["code"], _code_hash(uid, email, body.code)))
+    if not ok:
+        guard.hit(ipkey)
+        raise HTTPException(401, "Kod hatalı ya da süresi dolmuş.")
+    db.run("DELETE FROM otps WHERE id=?", row["id"])
+    name = db.query("SELECT customer FROM orders WHERE user_id=? AND email=? ORDER BY id DESC LIMIT 1", uid, email)[0]["customer"]
+    return _session(owner, email, name)
 
 
 @router.get("/c/{portal}/me")
 def c_me(portal: str, x_customer: str | None = Header(None)):
     owner = _owner(portal)
     cust = _customer(owner, x_customer)
-    out = {"business": owner["username"], "customer": None, "orders": []}
+    out = {"business": owner["username"], "customer": None, "orders": [], "otp": mail.enabled(), "otp_only": _otp_only()}
     if cust:
         out["customer"] = {"name": cust["customer"], "email": cust["email"]}
         out["orders"] = db.query(
@@ -89,7 +154,7 @@ def c_chats(portal: str, x_customer: str | None = Header(None)):
 @router.post("/c/{portal}/logout")
 def c_logout(portal: str, x_customer: str | None = Header(None)):
     owner = _owner(portal)
-    db.run("DELETE FROM cust_sessions WHERE token=? AND user_id=?", x_customer or "", owner["id"])
+    db.run("DELETE FROM cust_sessions WHERE token=? AND user_id=?", core.digest(x_customer), owner["id"])
     return {"ok": True}
 
 
@@ -115,8 +180,32 @@ def _open_ticket(chat):
     return rows[0] if rows else None
 
 
+def _rateable(chat):
+    """Çözülmüş ve henüz puanlanmamış ticket'ı olan sohbet puan isteyebilir."""
+    return bool(chat["ticket_id"]) and bool(db.query(
+        "SELECT 1 FROM tickets WHERE id=? AND user_id=? AND chat_id=? AND status='cozuldu' AND rating IS NULL",
+        chat["ticket_id"], chat["user_id"], chat["id"]))
+
+
 def _reply(chat, state):
-    return {"key": chat["key"], "state": state, "messages": core.chat_msgs(chat["id"])}
+    return {"key": chat["key"], "state": state, "messages": core.chat_msgs(chat["id"]),
+            "rate": state == "bot" and _rateable(chat)}
+
+
+class Rate(BaseModel):
+    score: int = Field(ge=1, le=5)
+
+
+@router.post("/c/{portal}/chat/{key}/rate")
+def c_rate(portal: str, key: str, body: Rate, x_customer: str | None = Header(None)):
+    owner = _owner(portal)
+    chat = _chat(owner, key, _customer(owner, x_customer))
+    if not chat:
+        raise HTTPException(404, "Sohbet bulunamadı.")
+    if not _rateable(chat):
+        raise HTTPException(409, "Şu an puan verilemez.")
+    db.run("UPDATE tickets SET rating=? WHERE id=? AND user_id=? AND rating IS NULL", body.score, chat["ticket_id"], owner["id"])
+    return {"ok": True}
 
 
 @router.post("/c/{portal}/chat")

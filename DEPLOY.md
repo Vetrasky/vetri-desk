@@ -25,10 +25,26 @@ Sınırları: adres her başlatışta değişir, bilgisayar kapanınca site kapa
 - **Denetim kaydı:** kim ne zaman ne yaptı (giriş, çözme, para işlemi, silme, dışa aktarma). Yönetim → Denetim kaydı.
 - **KVKK:** Yönetim → Müşteri verisi: e-posta ile müşterinin tüm verisini indir veya kalıcı sil.
 
+## Güvenlik
+**Uygulamanın içinde (`backend/shield.py` ve `main.py`):**
+- IP başına dakikada istek sınırı (`SHIELD_RPM`), 10 dakikada 40 başarısız giriş / kod denemesinden sonra IP'ye 15 dakika yasak, JSON için 1 MB, dosya yükleme için 16 MB gövde sınırı.
+- Oturum çerezleri ve müşteri oturumları veritabanında özet (hash) olarak tutulur; çerez `HttpOnly` ve `SameSite=Strict` (başka sitelerden gelen istekler giriş çerezini taşımaz).
+- CSP, `nosniff`, HTTPS'te HSTS; `/docs` ve `/openapi.json` kapalı.
+- Şifre en az 8 karakter; kullanıcı adı yalnızca Latin / Türkçe harf, rakam, `. _ -` (kiril benzeri harfle taklit edilemez); var olmayan kullanıcıya girişte de aynı süre harcanır.
+- Her rota otomatik testle sınıflandırılır: oturumsuz erişen ya da temsilcinin açabildiği yönetici rotası olursa test kırılır.
+
+**Sunucu güvenlik duvarı (senin yapman gereken; uygulama bunu kuramaz):**
+```sh
+ufw default deny incoming && ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 443/tcp && ufw enable
+```
+- Uygulama portunu (8000) dışarı açma; yalnızca `127.0.0.1`'e bağla ve Caddy / Cloudflare üzerinden eriş. `PROXY_HOPS`'u proxy sayısına göre ayarla; yanlışsa IP sınırı ve yasak herkese ortak olur.
+- SSH için anahtarla giriş, şifreyle girişi kapat; `fail2ban` ekle; işletim sistemi güncellemelerini otomatik aç.
+- Güvenlik duvarı bellekte çalışır, yeniden başlatınca sayaçlar sıfırlanır; tek süreç içindir.
+
 ## Bu sürümün sınırları (büyük kurumsal kullanım için)
 - **Veritabanı SQLite (tek dosya):** tek sunucuda küçük-orta trafik için yeterli; çok sunuculu ya da çok yüksek trafik için PostgreSQL'e geçmek gerekir. Henüz yapılmadı.
-- **Giriş:** kullanıcı adı + şifre. SSO (Google/Microsoft), iki adımlı doğrulama, e-posta ile şifre sıfırlama yok.
-- **Müşteri girişi:** sipariş no + e-posta. Müşteriye e-posta ile tek kullanımlık kod göndermek daha güvenli olur; bunun için e-posta (SMTP) servisi gerekir, yok.
+- **Giriş:** kullanıcı adı + şifre. SSO (Google/Microsoft) ve iki adımlı doğrulama yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "şifremi unuttum" e-postası yok.
+- **Müşteri girişi:** SMTP tanımlıysa e-postaya gelen 6 haneli kodla giriş açılır (`SMTP_*` değişkenleri, `.env.example`). `OTP_ONLY=1` ile sipariş no + e-posta girişi tamamen kapatılır; kapatmazsan sipariş numarası tahmin edilebilen mağazalarda zayıf kalır. Gerçek bir SMTP sunucusuyla henüz denenmedi, yalnızca sahte sunucuyla.
 - Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
 
 ## Seçenek A: kendi sunucun (VPS)

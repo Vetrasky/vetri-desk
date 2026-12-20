@@ -19,7 +19,8 @@ async function call(path, { json, token } = {}) {
 }
 
 function Account({ portal, info, token, chats, current, onToken, onOpen, onLogout }) {
-  const [f, setF] = useState({ order_no: '', email: '' })
+  const [f, setF] = useState({ order_no: '', email: '', code: '' })
+  const [step, setStep] = useState('email')
   const [err, setErr] = useState('')
   const submit = async e => {
     e.preventDefault()
@@ -57,15 +58,43 @@ function Account({ portal, info, token, chats, current, onToken, onOpen, onLogou
       </div>
     )
   }
+  const sendCode = async e => {
+    e.preventDefault()
+    try { await call(`/c/${portal}/otp`, { json: { email: f.email } }); setStep('code'); setErr('') } catch (x) { setErr(x.message) }
+  }
+  const verify = async e => {
+    e.preventDefault()
+    try { onToken((await call(`/c/${portal}/otp/verify`, { json: { email: f.email, code: f.code } })).token); setErr('') } catch (x) { setErr(x.message) }
+  }
+  const orderForm = (
+    <form onSubmit={submit}>
+      <input placeholder="Sipariş numarası" value={f.order_no} minLength={2} required onChange={e => setF({ ...f, order_no: e.target.value })} />
+      <input placeholder="Sipariş e-postası" type="email" value={f.email} required onChange={e => setF({ ...f, email: e.target.value })} />
+      {err && !info.otp && <p className="err">{err}</p>}
+      <button className="primary">Giriş yap</button>
+    </form>
+  )
   return (
     <details className="acct">
       <summary>Siparişim için giriş yap (taleplerini her cihazdan görürsün)</summary>
-      <form onSubmit={submit}>
-        <input placeholder="Sipariş numarası" value={f.order_no} minLength={2} required onChange={e => setF({ ...f, order_no: e.target.value })} />
-        <input placeholder="Sipariş e-postası" type="email" value={f.email} required onChange={e => setF({ ...f, email: e.target.value })} />
-        {err && <p className="err">{err}</p>}
-        <button className="primary">Giriş yap</button>
-      </form>
+      {info.otp ? (
+        <>
+          {step === 'email'
+            ? <form onSubmit={sendCode}>
+                <input placeholder="Sipariş e-postası" type="email" value={f.email} required onChange={e => setF({ ...f, email: e.target.value })} />
+                {err && <p className="err">{err}</p>}
+                <button className="primary">E-postama kod gönder</button>
+              </form>
+            : <form onSubmit={verify}>
+                <p className="muted">Kayıtlı bir adres girdiysen {f.email} adresine 6 haneli kod gönderdik (10 dakika geçerli).</p>
+                <input placeholder="6 haneli kod" inputMode="numeric" pattern="\d{6}" maxLength={6} value={f.code} required autoComplete="one-time-code" onChange={e => setF({ ...f, code: e.target.value })} />
+                {err && <p className="err">{err}</p>}
+                <button className="primary">Giriş yap</button>
+                <button type="button" className="link" onClick={() => { setStep('email'); setErr('') }}>Başka adres</button>
+              </form>}
+          {!info.otp_only && <details className="alt"><summary>Sipariş numarasıyla giriş</summary>{orderForm}</details>}
+        </>
+      ) : orderForm}
     </details>
   )
 }
@@ -82,6 +111,7 @@ export default function Portal({ token: portal }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [chats, setChats] = useState([])
+  const [rate, setRate] = useState(false)
   const end = useRef(null)
 
   const loadInfo = useCallback(() => call(`/c/${portal}/me`, { token: cust }).then(d => {
@@ -92,7 +122,7 @@ export default function Portal({ token: portal }) {
 
   useEffect(() => {
     if (!key) return
-    const load = () => call(`/c/${portal}/chat/${key}`, { token: cust }).then(d => { setMsgs(d.messages); setState(d.state) })
+    const load = () => call(`/c/${portal}/chat/${key}`, { token: cust }).then(d => { setMsgs(d.messages); setState(d.state); setRate(!!d.rate) })
       .catch(x => { if (x.status === 404) { setKey(null); store.set(kk, null); setMsgs([]) } })
     load()
     const id = setInterval(load, 4000)
@@ -116,12 +146,15 @@ export default function Portal({ token: portal }) {
     setMsgs(v => [...v, { role: 'customer', text: m, created: Date.now() / 1000 }])
     try {
       const d = await call(`/c/${portal}/chat`, { json: { key, message: m }, token: cust })
-      setKey(d.key); store.set(kk, d.key); setMsgs(d.messages); setState(d.state)
+      setKey(d.key); store.set(kk, d.key); setMsgs(d.messages); setState(d.state); setRate(!!d.rate)
     } catch (x) { setErr(x.message); setText(m); setMsgs(v => v.slice(0, -1)) }
     setBusy(false)
   }
-  const open = k => { setMsgs([]); setState('bot'); setKey(k); store.set(kk, k) }
-  const fresh = () => { setKey(null); store.set(kk, null); setMsgs([]); setState('bot') }
+  const score = async n => {
+    try { await call(`/c/${portal}/chat/${key}/rate`, { json: { score: n }, token: cust }); setRate(false) } catch (x) { setErr(x.message) }
+  }
+  const open = k => { setMsgs([]); setState('bot'); setRate(false); setKey(k); store.set(kk, k) }
+  const fresh = () => { setKey(null); store.set(kk, null); setMsgs([]); setState('bot'); setRate(false) }
 
   if (fatal) return <div className="hub"><p className="err">{fatal}</p></div>
   if (!info) return null
@@ -144,6 +177,11 @@ export default function Portal({ token: portal }) {
           <div key={i} className={'msg ' + m.role}><small>{WHO[m.role]}</small><p>{m.text}</p></div>
         ))}
         {busy && <div className="msg bot"><small>V.E.T.R.I.</small><p>Yazıyor…</p></div>}
+        {rate && (
+          <div className="rate"><span>Destek nasıl geçti?</span>
+            {[1, 2, 3, 4, 5].map(n => <button key={n} aria-label={`${n} puan`} onClick={() => score(n)}>{'★'.repeat(n)}</button>)}
+          </div>
+        )}
         {state === 'human' && <p className="banner">Talebin destek ekibinde. Cevap gelince burada görünecek; bu sohbeti sonra aynı cihazdan açabilirsin.</p>}
         <div ref={end} />
       </div>

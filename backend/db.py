@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS tickets(
   draft TEXT NOT NULL, confidence INTEGER NOT NULL, needs_human INTEGER NOT NULL,
   sources TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'acik',
   created REAL NOT NULL, due REAL NOT NULL, resolved REAL, reply TEXT, action TEXT,
-  chat_id INTEGER, customer TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '');
+  chat_id INTEGER, customer TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', assignee INTEGER, rating INTEGER);
 CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, no TEXT NOT NULL, customer TEXT NOT NULL,
   email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL, status TEXT NOT NULL, amount INTEGER NOT NULL,
@@ -36,6 +36,11 @@ CREATE TABLE IF NOT EXISTS cust_sessions(
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, org INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_org ON audit(org, id);
+CREATE TABLE IF NOT EXISTS notes(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS notes_ticket ON notes(ticket_id);
+CREATE TABLE IF NOT EXISTS otps(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, email TEXT NOT NULL, code TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS hits(key TEXT NOT NULL, ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS hits_key ON hits(key, ts);
 CREATE INDEX IF NOT EXISTS msgs_chat ON chat_msgs(chat_id);
@@ -47,6 +52,7 @@ COLUMNS = (
     ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
+    ("tickets", "assignee", "INTEGER"), ("tickets", "rating", "INTEGER"),
     ("tickets", "customer", "TEXT NOT NULL DEFAULT ''"), ("tickets", "email", "TEXT NOT NULL DEFAULT ''"),
 )
 

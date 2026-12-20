@@ -9,21 +9,22 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, main, rag
+from backend import ai, core, customer, db, evalset, mail, main, rag, shield
 
 REAL_EXPAND = ai.expand
 
 
 def client(name):
     c = TestClient(main.app)
-    assert c.post("/api/register", json={"username": name, "password": "secret1"}).status_code == 200
+    assert c.post("/api/register", json={"username": name, "password": "secret12"}).status_code == 200
     return c
 
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
+    shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps"):
         db.run(f"DELETE FROM {t}")
 
 
@@ -329,7 +330,7 @@ def test_login_throttled_per_order(monkeypatch):
 def test_me_for_anonymous_and_bad_portal():
     c, tk = seeded()
     anon = TestClient(main.app)
-    assert anon.get(f"/api/c/{tk}/me").json() == {"business": "ali", "customer": None, "orders": []}
+    assert anon.get(f"/api/c/{tk}/me").json() == {"business": "ali", "customer": None, "orders": [], "otp": False, "otp_only": False}
     assert anon.get("/api/c/yok/me").status_code == 404
     assert anon.get(f"/api/c/{tk}/me", headers={"X-Customer": "uydurma"}).json()["customer"] is None
 
@@ -586,7 +587,7 @@ def test_invite_code(monkeypatch):
     monkeypatch.setenv("INVITE_CODE", "gizli")
     monkeypatch.setenv("PUBLIC_URL", "https://destek.firma.com/")
     assert anon.get("/api/config").json() == {"invite": True, "public": "https://destek.firma.com"}
-    body = {"username": "yeni", "password": "secret1"}
+    body = {"username": "yeni", "password": "secret12"}
     assert anon.post("/api/register", json=body).status_code == 403
     assert anon.post("/api/register", json={**body, "invite": "yanlis"}).status_code == 403
     assert anon.post("/api/register", json={**body, "invite": "gizli"}).status_code == 200
@@ -597,14 +598,14 @@ def test_agent_login_throttled():
     anon = TestClient(main.app)
     for _ in range(10):
         assert anon.post("/api/login", json={"username": "ali", "password": "yanlis1"}).status_code == 401
-    assert anon.post("/api/login", json={"username": "ali", "password": "secret1"}).status_code == 429
+    assert anon.post("/api/login", json={"username": "ali", "password": "secret12"}).status_code == 429
 
 
 def test_cookie_is_secure_only_over_https():
     https = TestClient(main.app, base_url="https://testserver")
-    r = https.post("/api/register", json={"username": "ali", "password": "secret1"})
+    r = https.post("/api/register", json={"username": "ali", "password": "secret12"})
     assert "secure" in r.headers["set-cookie"].lower()
-    r = TestClient(main.app).post("/api/register", json={"username": "veli", "password": "secret1"})
+    r = TestClient(main.app).post("/api/register", json={"username": "veli", "password": "secret12"})
     assert "secure" not in r.headers["set-cookie"].lower()
 
 
@@ -682,15 +683,15 @@ def test_agent_password_spraying_across_usernames_is_throttled():
     anon = TestClient(main.app)
     for i in range(30):
         assert anon.post("/api/login", json={"username": f"kullanici{i}", "password": "yanlis1"}).status_code == 401
-    assert anon.post("/api/login", json={"username": "ali", "password": "secret1"}).status_code == 429
+    assert anon.post("/api/login", json={"username": "ali", "password": "secret12"}).status_code == 429
 
 
 def test_register_attempts_are_throttled(monkeypatch):
     monkeypatch.setenv("INVITE_CODE", "gizli")
     anon = TestClient(main.app)
     for i in range(20):
-        assert anon.post("/api/register", json={"username": f"yeni{i}", "password": "secret1", "invite": "x"}).status_code == 403
-    assert anon.post("/api/register", json={"username": "yeni", "password": "secret1", "invite": "gizli"}).status_code == 429
+        assert anon.post("/api/register", json={"username": f"yeni{i}", "password": "secret12", "invite": "x"}).status_code == 403
+    assert anon.post("/api/register", json={"username": "yeni", "password": "secret12", "invite": "gizli"}).status_code == 429
 
 
 def test_client_ip_ignores_spoofed_forwarded_for(monkeypatch):
@@ -768,10 +769,10 @@ ORDER = {"customer": "Ali", "email": "ali@x.com", "product": "Mouse", "status": 
 
 
 def team(c, name="ayse", role="agent"):
-    r = c.post("/api/team", json={"username": name, "password": "secret1", "role": role})
+    r = c.post("/api/team", json={"username": name, "password": "secret12", "role": role})
     assert r.status_code == 200, r.text
     m = TestClient(main.app)
-    assert m.post("/api/login", json={"username": name, "password": "secret1"}).status_code == 200
+    assert m.post("/api/login", json={"username": name, "password": "secret12"}).status_code == 200
     return m
 
 
@@ -825,7 +826,7 @@ def test_agent_works_on_owner_tickets_only(monkeypatch):
     ("delete", "/api/tickets/1", {}),
     ("post", "/api/tickets/1/action", {}),
     ("get", "/api/team", {}),
-    ("post", "/api/team", {"json": {"username": "yeni1", "password": "secret1", "role": "agent"}}),
+    ("post", "/api/team", {"json": {"username": "yeni1", "password": "secret12", "role": "agent"}}),
     ("delete", "/api/team/1", {}),
     ("get", "/api/audit", {}),
     ("get", "/api/customers/export", {"params": {"email": "a@x.com"}}),
@@ -862,14 +863,14 @@ def test_team_removal_ends_sessions_and_is_per_business():
     assert b.delete(f"/api/team/{mid}").status_code == 404
     assert a.delete(f"/api/team/{mid}").status_code == 200
     assert agent.get("/api/tickets").status_code == 401
-    assert TestClient(main.app).post("/api/login", json={"username": "ayse", "password": "secret1"}).status_code == 401
+    assert TestClient(main.app).post("/api/login", json={"username": "ayse", "password": "secret12"}).status_code == 401
     assert b.get("/api/team").json() == [{"id": b.get("/api/team").json()[0]["id"], "username": "veli", "role": "admin", "owner": True}]
 
 
 def test_team_validation():
     c = client("ali")
-    assert c.post("/api/team", json={"username": "ali", "password": "secret1", "role": "agent"}).status_code == 409
-    assert c.post("/api/team", json={"username": "yeni1", "password": "secret1", "role": "root"}).status_code == 422
+    assert c.post("/api/team", json={"username": "ali", "password": "secret12", "role": "agent"}).status_code == 409
+    assert c.post("/api/team", json={"username": "yeni1", "password": "secret12", "role": "root"}).status_code == 422
     assert c.post("/api/team", json={"username": "yeni1", "password": "123", "role": "agent"}).status_code == 422
 
 
@@ -973,3 +974,444 @@ def test_ticket_chat_never_crosses_tenants_when_chat_ids_are_reused(monkeypatch)
     assert a.get(f"/api/tickets/{t['id']}/chat").json() == []
     a.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "A'dan cevap"})
     assert [m["role"] for m in TestClient(main.app).get(f"/api/c/{tk_b}/chat/{key}").json()["messages"]] == ["customer", "bot"]
+
+
+# ---------- v6: atama, not, şifre, puan, e-posta kodu ----------
+def ids(c):
+    return {m["username"]: m["id"] for m in c.get("/api/team").json()}
+
+
+def escalated(monkeypatch):
+    """Anonim sohbetten açılmış bir ticket üretir: (işletme istemcisi, portal, sohbet anahtarı, ticket kimliği)."""
+    c, tk = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="İletildi, ekibimiz bakacak.", sources=())
+    key = say(tk, "param yatmadı").json()["key"]
+    return c, tk, key, c.get("/api/tickets").json()[0]["id"]
+
+
+def test_assignment_rules(monkeypatch):
+    owner = client("ali")
+    fake(monkeypatch)
+    tid = new(owner)["id"]
+    ayse, can = team(owner, "ayse"), team(owner, "can")
+    uid = ids(owner)
+    assert owner.post(f"/api/tickets/{tid}/assign", json={"user_id": uid["ayse"]}).status_code == 200
+    t = owner.get("/api/tickets").json()[0]
+    assert t["assignee"] == uid["ayse"] and t["assignee_name"] == "ayse"
+    assert can.post(f"/api/tickets/{tid}/assign", json={"user_id": uid["ali"]}).status_code == 403   # başkasına atayamaz
+    assert can.post(f"/api/tickets/{tid}/assign", json={"user_id": None}).status_code == 403          # başkasının işini bırakamaz
+    assert can.post(f"/api/tickets/{tid}/assign", json={"user_id": uid["can"]}).json()["assignee_name"] == "can"  # üstlenir
+    assert can.post(f"/api/tickets/{tid}/assign", json={"user_id": None}).json()["assignee"] is None
+    other = client("veli")
+    assert owner.post(f"/api/tickets/{tid}/assign", json={"user_id": ids(other)["veli"]}).status_code == 404
+    assert other.post(f"/api/tickets/{tid}/assign", json={"user_id": ids(other)["veli"]}).status_code == 404
+    owner.post(f"/api/tickets/{tid}/assign", json={"user_id": uid["ayse"]})
+    owner.delete(f"/api/team/{uid['ayse']}")
+    assert owner.get("/api/tickets").json()[0]["assignee"] is None
+    assert any(e["action"] == "ticket.assign" for e in owner.get("/api/audit").json())
+
+
+def test_internal_notes_stay_internal(monkeypatch):
+    owner, tk, key, tid = escalated(monkeypatch)
+    agent = team(owner)
+    assert agent.post(f"/api/tickets/{tid}/notes", json={"text": "müşteri sinirli"}).status_code == 200
+    notes = owner.get(f"/api/tickets/{tid}/notes").json()
+    assert notes[0]["text"] == "müşteri sinirli" and notes[0]["author"] == "ayse" and notes[0]["ts"] > 0
+    assert "sinirli" not in TestClient(main.app).get(f"/api/c/{tk}/chat/{key}").text
+    assert "sinirli" not in str(owner.get("/api/tickets").json())
+    other = client("veli")
+    assert other.get(f"/api/tickets/{tid}/notes").status_code == 404
+    assert other.post(f"/api/tickets/{tid}/notes", json={"text": "x"}).status_code == 404
+    assert owner.post(f"/api/tickets/{tid}/notes", json={"text": ""}).status_code == 422
+    owner.delete(f"/api/tickets/{tid}")
+    assert db.query("SELECT count(*) n FROM notes")[0]["n"] == 0
+
+
+def test_customer_delete_removes_notes_and_export_includes_them(monkeypatch):
+    c, tk = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="İletildi, ekibimiz bakacak.", sources=())
+    cust = cust_login(tk).json()["token"]
+    say(tk, "param yatmadı", cust=cust)
+    tid = c.get("/api/tickets").json()[0]["id"]
+    c.post(f"/api/tickets/{tid}/notes", json={"text": "arandı"})
+    assert c.get("/api/customers/export", params={"email": "ayse@example.com"}).json()["tickets"][0]["notes"][0]["text"] == "arandı"
+    c.delete("/api/customers", params={"email": "ayse@example.com"})
+    assert db.query("SELECT count(*) n FROM notes")[0]["n"] == 0
+
+
+def test_change_own_password():
+    c = client("ali")
+    c2 = TestClient(main.app)
+    assert c2.post("/api/login", json={"username": "ali", "password": "secret12"}).status_code == 200
+    assert c.post("/api/password", json={"old": "yanlis123", "new": "yeni-sifre1"}).status_code == 401
+    assert c.post("/api/password", json={"old": "secret12", "new": "kisa"}).status_code == 422
+    assert c.post("/api/password", json={"old": "secret12", "new": "yeni-sifre1"}).status_code == 200
+    assert c.get("/api/me").status_code == 200 and c2.get("/api/me").status_code == 401
+    anon = TestClient(main.app)
+    assert anon.post("/api/login", json={"username": "ali", "password": "secret12"}).status_code == 401
+    assert anon.post("/api/login", json={"username": "ali", "password": "yeni-sifre1"}).status_code == 200
+    assert c.get("/api/audit").json()[0]["action"] in ("login", "password.change")
+    assert "password.change" in {e["action"] for e in c.get("/api/audit").json()}
+
+
+def test_password_guessing_is_throttled():
+    c = client("ali")
+    codes = [c.post("/api/password", json={"old": "yanlis123", "new": "yeni-sifre1"}).status_code for _ in range(11)]
+    assert codes[:10] == [401] * 10 and codes[10] == 429
+    assert c.post("/api/password", json={"old": "secret12", "new": "yeni-sifre1"}).status_code == 429
+
+
+def test_admin_resets_member_password():
+    owner = client("ali")
+    agent = team(owner)
+    mid = ids(owner)["ayse"]
+    assert agent.post(f"/api/team/{mid}/password", json={"password": "baska-sifre1"}).status_code == 403
+    assert client("veli").post(f"/api/team/{mid}/password", json={"password": "baska-sifre1"}).status_code == 404
+    assert owner.post(f"/api/team/{mid}/password", json={"password": "kisa"}).status_code == 422
+    assert owner.post(f"/api/team/{mid}/password", json={"password": "baska-sifre1"}).status_code == 200
+    assert agent.get("/api/me").status_code == 401
+    anon = TestClient(main.app)
+    assert anon.post("/api/login", json={"username": "ayse", "password": "secret12"}).status_code == 401
+    assert anon.post("/api/login", json={"username": "ayse", "password": "baska-sifre1"}).status_code == 200
+    adm = team(owner, "mudur", "admin")
+    assert adm.post(f"/api/team/{ids(owner)['ali']}/password", json={"password": "baska-sifre1"}).status_code == 404  # sahibin şifresi
+    assert adm.post(f"/api/team/{ids(owner)['mudur']}/password", json={"password": "baska-sifre1"}).status_code == 409  # kendi şifresi
+    assert "password.reset" in {e["action"] for e in owner.get("/api/audit").json()}
+
+
+def test_rating_flow(monkeypatch):
+    c, tk, key, tid = escalated(monkeypatch)
+    g = TestClient(main.app)
+    rate = f"/api/c/{tk}/chat/{key}/rate"
+    assert g.post(rate, json={"score": 5}).status_code == 409                 # henüz çözülmedi
+    assert g.get(f"/api/c/{tk}/chat/{key}").json()["rate"] is False
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "Yapıldı."})
+    assert g.get(f"/api/c/{tk}/chat/{key}").json()["rate"] is True
+    assert g.post(rate, json={"score": 6}).status_code == 422 and g.post(rate, json={"score": 0}).status_code == 422
+    assert g.post(rate, json={"score": 4}).status_code == 200
+    assert g.get(f"/api/c/{tk}/chat/{key}").json()["rate"] is False
+    assert g.post(rate, json={"score": 5}).status_code == 409                 # ikinci kez olmaz
+    assert c.get("/api/stats").json()["csat"] == {"avg": 4.0, "count": 1}
+    assert g.post(f"/api/c/{tk}/chat/yok/rate", json={"score": 5}).status_code == 404
+    assert c.get("/api/tickets").json()[0]["rating"] == 4
+    c.post(f"/api/tickets/{tid}/reopen")
+    assert c.get("/api/stats").json()["csat"] == {"avg": None, "count": 0}
+
+
+def test_rating_needs_the_customer_session_for_verified_chats(monkeypatch):
+    c, tk = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="İletildi, ekibimiz bakacak.", sources=())
+    cust = cust_login(tk).json()["token"]
+    key = say(tk, "param yatmadı", cust=cust).json()["key"]
+    c.post(f"/api/tickets/{c.get('/api/tickets').json()[0]['id']}/resolve", json={"reply": "Yapıldı."})
+    g = TestClient(main.app)
+    assert g.post(f"/api/c/{tk}/chat/{key}/rate", json={"score": 1}).status_code == 404
+    assert g.post(f"/api/c/{tk}/chat/{key}/rate", json={"score": 5}, headers={"X-Customer": cust}).status_code == 200
+
+
+def mailbox(monkeypatch):
+    sent = []
+    monkeypatch.setattr(mail, "enabled", lambda: True)
+    monkeypatch.setattr(mail, "send", lambda to, subject, body: sent.append((to, subject, body)))
+    return sent
+
+
+def code_of(sent):
+    return re.search(r"\b(\d{6})\b", sent[-1][2]).group(1)
+
+
+def test_otp_login_flow(monkeypatch):
+    c, tk = seeded()
+    sent = mailbox(monkeypatch)
+    g = TestClient(main.app)
+    assert g.post(f"/api/c/{tk}/otp", json={"email": " AYSE@example.com "}).status_code == 200
+    assert sent[0][0] == "ayse@example.com"
+    code = code_of(sent)
+    wrong = "000000" if code != "000000" else "111111"
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": wrong}).status_code == 401
+    r = g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": code})
+    assert r.status_code == 200
+    me = g.get(f"/api/c/{tk}/me", headers={"X-Customer": r.json()["token"]}).json()
+    assert me["customer"]["name"] == "Ayşe" and len(me["orders"]) == 1 and me["otp"] is True
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": code}).status_code == 401  # tek kullanımlık
+
+
+def test_otp_does_not_reveal_whether_email_exists(monkeypatch):
+    c, tk = seeded()
+    sent = mailbox(monkeypatch)
+    g = TestClient(main.app)
+    known = g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"})
+    unknown = g.post(f"/api/c/{tk}/otp", json={"email": "yok@example.com"})
+    assert known.status_code == unknown.status_code == 200 and known.json() == unknown.json()
+    assert [m[0] for m in sent] == ["ayse@example.com"]
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "yok@example.com", "code": "123456"}).status_code == 401
+
+
+def test_otp_locks_after_five_wrong_tries_and_expires(monkeypatch):
+    c, tk = seeded()
+    sent = mailbox(monkeypatch)
+    g = TestClient(main.app)
+    g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"})
+    code = code_of(sent)
+    wrong = "000000" if code != "000000" else "111111"
+    for _ in range(5):
+        assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": wrong}).status_code == 401
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": code}).status_code == 401
+    g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"})          # yeni kod eskisini geçersiz kılar
+    fresh = code_of(sent)
+    db.run("UPDATE otps SET expires=1")
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": fresh}).status_code == 401
+
+
+def test_otp_requests_are_throttled(monkeypatch):
+    c, tk = seeded()
+    sent = mailbox(monkeypatch)
+    g = TestClient(main.app)
+    codes = [g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"}).status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429] and len(sent) == 3
+    assert [g.post(f"/api/c/{tk}/otp", json={"email": f"x{i}@example.com"}).status_code for i in range(8)] == [200] * 7 + [429]
+
+
+def test_otp_unavailable_without_smtp_and_malformed_code():
+    c, tk = seeded()
+    g = TestClient(main.app)
+    assert g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"}).status_code == 503
+    me = g.get(f"/api/c/{tk}/me").json()
+    assert me["otp"] is False and me["otp_only"] is False
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": "12ab56"}).status_code == 422
+
+
+def test_otp_only_mode_disables_order_number_login(monkeypatch):
+    c, tk = seeded()
+    mailbox(monkeypatch)
+    assert cust_login(tk).status_code == 200
+    monkeypatch.setenv("OTP_ONLY", "1")
+    assert cust_login(tk).status_code == 403
+    assert TestClient(main.app).get(f"/api/c/{tk}/me").json()["otp_only"] is True
+
+
+def test_otp_codes_are_per_business_and_not_stored_in_clear(monkeypatch):
+    c, tk = seeded()
+    sent = mailbox(monkeypatch)
+    b = client("veli")
+    b.post("/api/orders", json={**ORDER, "email": "ayse@example.com"})
+    tk_b = b.get("/api/me").json()["portal"]
+    g = TestClient(main.app)
+    g.post(f"/api/c/{tk}/otp", json={"email": "ayse@example.com"})
+    code = code_of(sent)
+    assert code not in str(db.query("SELECT * FROM otps"))
+    assert g.post(f"/api/c/{tk_b}/otp/verify", json={"email": "ayse@example.com", "code": code}).status_code == 401
+    assert g.post(f"/api/c/{tk}/otp/verify", json={"email": "ayse@example.com", "code": code}).status_code == 200
+
+
+def fake_smtp():
+    import socketserver
+    import threading
+    got = {}
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            say_ = lambda s: self.wfile.write((s + "\r\n").encode())
+            say_("220 hi")
+            body, lines = False, []
+            while True:
+                raw = self.rfile.readline()
+                if not raw:
+                    break
+                line = raw.decode().rstrip("\r\n")
+                if body:
+                    if line == ".":
+                        body = False
+                        say_("250 ok")
+                    else:
+                        lines.append(line)
+                    continue
+                cmd = line.upper()
+                if cmd.startswith("RCPT"):
+                    got.setdefault("rcpt", []).append(line)
+                if cmd == "DATA":
+                    body = True
+                    say_("354 go")
+                elif cmd == "QUIT":
+                    say_("221 bye")
+                    break
+                else:
+                    say_("250 ok")
+            got["data"] = "\n".join(lines)
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, got
+
+
+def test_mail_send_speaks_smtp_and_refuses_header_injection(monkeypatch):
+    srv, got = fake_smtp()
+    for k, v in {"SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(srv.server_address[1]), "SMTP_FROM": "destek@firma.com", "SMTP_STARTTLS": "0"}.items():
+        monkeypatch.setenv(k, v)
+    assert mail.enabled()
+    mail.send("ayse@example.com", "Doğrulama kodu", "Kodunuz: 123456")
+    srv.shutdown()
+    assert [r.upper() for r in got["rcpt"]] == ["RCPT TO:<AYSE@EXAMPLE.COM>"] and "123456" in got["data"] and "destek@firma.com" in got["data"]
+    with pytest.raises(ValueError):
+        mail.send("a@x.com\r\nBcc: z@x.com", "s", "b")
+
+
+# ---------- v6: güvenlik duvarı ve sertleştirme ----------
+def test_body_size_limits():
+    c = TestClient(main.app)
+    json_hdr = {"content-type": "application/json"}
+    assert c.post("/api/login", content="x" * (2 << 20), headers=json_hdr).status_code == 413
+
+    def chunks():  # Content-Length yok: parça parça gelen gövde de sınırlanır
+        for _ in range(40):
+            yield b"x" * 65536
+    assert c.post("/api/login", content=chunks(), headers=json_hdr).status_code == 413
+    ali = client("ali")
+    assert ali.post("/api/docs", files={"file": ("k.md", b"x" * (3 << 20))}).status_code == 200
+    assert ali.post("/api/docs", files={"file": ("k.md", b"x" * (17 << 20))}).status_code == 413
+
+
+def test_ip_request_limit(monkeypatch):
+    monkeypatch.setattr(shield, "RPM", 5)
+    c = TestClient(main.app)
+    assert [c.get("/api/config").status_code for _ in range(7)] == [200] * 5 + [429] * 2
+    assert c.get("/api/health").status_code == 200   # sağlık kontrolü sınırlanmaz
+    monkeypatch.setenv("PROXY_HOPS", "1")
+    assert c.get("/api/config", headers={"X-Forwarded-For": "9.9.9.9"}).status_code == 200   # başka istemci etkilenmez
+
+
+def test_auto_ban_after_repeated_auth_failures(monkeypatch):
+    monkeypatch.setattr(shield, "BAN_FAILS", 5)
+    c = TestClient(main.app)
+    for i in range(5):
+        assert c.post("/api/login", json={"username": f"kisi{i}", "password": "x"}).status_code == 401
+    r = c.get("/api/health")
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    monkeypatch.setenv("PROXY_HOPS", "1")
+    assert c.get("/api/health", headers={"X-Forwarded-For": "9.9.9.9"}).status_code == 200
+    shield.reset()
+    assert c.get("/api/health").status_code == 200
+
+
+def test_normal_failures_do_not_ban():
+    c = TestClient(main.app)
+    for _ in range(6):   # örn. sayfa açılışında oturumsuz /me çağrıları ve birkaç yanlış şifre
+        c.get("/api/me")
+    c.post("/api/login", json={"username": "kimse", "password": "x"})
+    assert c.get("/api/health").status_code == 200
+
+
+def test_security_headers_include_csp_and_hsts():
+    r = TestClient(main.app, base_url="https://testserver").get("/api/health")
+    csp = r.headers["content-security-policy"]
+    assert "default-src 'self'" in csp and "script-src 'self'" in csp and "object-src 'none'" in csp and "base-uri 'none'" in csp
+    assert r.headers["strict-transport-security"].startswith("max-age=")
+    assert "strict-transport-security" not in TestClient(main.app).get("/api/health").headers
+
+
+@pytest.mark.skipif(not main.dist.exists(), reason="arayüz derlenmemiş")
+@pytest.mark.parametrize("path", ["/.env", "/data.db", "/..%2f..%2fbackend%2fmain.py", "/%2e%2e/backend/main.py", "/backend/main.py", "/.git/config"])
+def test_static_server_does_not_leak_files(path):
+    r = TestClient(main.app).get(path)
+    assert "load_dotenv" not in r.text and "GROQ_API_KEY" not in r.text and "[core]" not in r.text
+
+
+def walk(dependant, seen=None):
+    seen = set() if seen is None else seen
+    for d in dependant.dependencies:
+        seen.add(d.call)
+        walk(d, seen)
+    return seen
+
+
+def api_routes():
+    return [r for r in main.app.routes if getattr(r, "path", "").startswith("/api/")]
+
+
+def test_every_api_route_is_either_public_or_needs_a_session():
+    public = {"/api/health", "/api/config", "/api/login", "/api/register", "/api/logout", "/api/v1/orders"}
+    for r in api_routes():
+        calls = walk(r.dependant)
+        assert r.path in public or r.path.startswith("/api/c/") or main.who in calls, r.path
+
+
+def test_agents_get_403_on_every_admin_route():
+    agent = team(client("ali"))
+    admin_routes = [(r.path, m) for r in api_routes() if main.admin in walk(r.dependant) for m in r.methods]
+    assert len(admin_routes) >= 18
+    for path, method in admin_routes:
+        url = re.sub(r"\{[^}]+\}", "1", path)
+        assert agent.request(method, url).status_code == 403, (method, path)
+
+
+def test_login_cost_is_the_same_for_unknown_users(monkeypatch):
+    calls = []
+    real = main._hash
+    monkeypatch.setattr(main, "_hash", lambda pw, salt: (calls.append(1), real(pw, salt))[1])
+    client("ali")
+    calls.clear()
+    c = TestClient(main.app)
+    c.post("/api/login", json={"username": "yokboyle", "password": "x"})
+    c.post("/api/login", json={"username": "ali", "password": "x"})
+    assert len(calls) == 2
+
+
+def test_usernames_are_case_insensitive_and_restricted():
+    client("Ali")
+    anon = TestClient(main.app)
+    assert anon.post("/api/register", json={"username": "ali", "password": "secret12"}).status_code == 409
+    assert anon.post("/api/login", json={"username": "ALI", "password": "secret12"}).status_code == 200
+    for bad in ("a b c", "ali\u200b", "<b>kim</b>", "ab"):
+        assert anon.post("/api/register", json={"username": bad, "password": "secret12"}).status_code == 422
+    assert anon.post("/api/register", json={"username": "yeni_kisi", "password": "kisa"}).status_code == 422
+    assert team_name_conflict()
+
+
+def team_name_conflict():
+    c = TestClient(main.app)
+    c.post("/api/login", json={"username": "ali", "password": "secret12"})
+    return c.post("/api/team", json={"username": "ALI", "password": "secret12", "role": "agent"}).status_code == 409
+
+
+def test_session_tokens_are_stored_hashed():
+    c = client("ali")
+    token = c.cookies.get("session")
+    assert token and token not in str(db.query("SELECT * FROM sessions"))
+    assert c.get("/api/me").status_code == 200
+
+
+def test_customer_session_tokens_are_stored_hashed():
+    c, tk = seeded()
+    token = cust_login(tk).json()["token"]
+    assert token not in str(db.query("SELECT * FROM cust_sessions"))
+    assert TestClient(main.app).get(f"/api/c/{tk}/me", headers={"X-Customer": token}).json()["customer"]["name"] == "Ayşe"
+
+
+def test_csv_with_oversized_field_is_rejected_not_500():
+    c = client("ali")
+    big = "customer,email,product,status,amount\n" + "A" * 200000 + ",a@x.com,p,s,5\n"
+    assert c.post("/api/orders/import", files={"file": ("s.csv", big.encode())}).status_code == 422
+
+
+def test_api_docs_are_closed_by_default():
+    anon = TestClient(main.app)
+    assert [anon.get(p).status_code for p in ("/docs", "/redoc", "/openapi.json")] == [404] * 3
+
+
+def test_lookalike_usernames_are_refused():
+    anon = TestClient(main.app)
+    for bad in ("firm\u0430a", "ali\u200bx", "ali\u202ex"):   # kiril 'а', sıfır genişlikli boşluk, sağdan sola işareti
+        assert anon.post("/api/register", json={"username": bad, "password": "secret12"}).status_code == 422
+    assert anon.post("/api/register", json={"username": "Şükrü_Çağlar.1", "password": "secret12"}).status_code == 200
+
+
+def test_shield_memory_is_bounded_by_purging_stale_entries(monkeypatch):
+    import time as t
+    old = t.time() - 3600
+    for i in range(20005):
+        shield._reqs[f"ip{i}"].append(old)
+    TestClient(main.app).get("/api/config")
+    assert len(shield._reqs) < 100

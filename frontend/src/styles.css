@@ -164,3 +164,16 @@ select { font: inherit; color: inherit; border-radius: 10px; border: 1px solid v
 .mine li button.on { border-color: var(--acc); }
 .mine small { color: var(--muted); }
 @media (max-width: 860px) { .teamform { grid-template-columns: 1fr; } }
+
+.kpis { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.assign { align-items: center; }
+.notes { border-top: 1px solid var(--line); padding-top: 8px; }
+.notes summary { cursor: pointer; }
+.notes p { margin: 8px 0; font-size: 14px; overflow-wrap: anywhere; }
+.notes form input { flex: 1; }
+.acctform { display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
+.rate { align-self: center; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: center; color: var(--muted); font-size: 14px; }
+.rate button { padding: 2px 8px; color: var(--yuksek); font-size: 13px; }
+.alt { margin-top: 8px; }
+.alt summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.link { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0; }

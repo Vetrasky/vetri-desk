@@ -1,4 +1,5 @@
 """Panelin ve müşteri sohbetinin ortak kullandığı ticket ve sipariş mantığı."""
+import hashlib
 import json
 import re
 import secrets
@@ -55,6 +56,11 @@ def upsert_order(uid, o):
               ON CONFLICT(user_id,no) DO UPDATE SET customer=excluded.customer, email=excluded.email,
               product=excluded.product, status=excluded.status, amount=excluded.amount""",
            uid, o.no, o.customer, o.email, o.product, o.status, o.amount)
+
+
+def digest(token):
+    """Oturum jetonları veritabanında düz değil özet olarak tutulur; veritabanı sızsa da çerezler çalınamaz."""
+    return hashlib.sha256((token or "").encode()).hexdigest()
 
 
 def audit(org, actor, action, detail=""):

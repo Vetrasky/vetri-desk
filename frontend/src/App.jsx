@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Accuracy, Action, Orders, useCriticalAlert } from './Extras'
 import { Customer, Transcript } from './TicketChat'
 import Admin from './Admin'
+import Account from './Account'
+import { Assign, Notes } from './Triage'
 
 export const URG = { kritik: 'Kritik', yuksek: 'Yüksek', orta: 'Orta', dusuk: 'Düşük' }
 export const CAT = { odeme: 'Ödeme', iade: 'İade', kargo: 'Kargo', teknik: 'Teknik', hesap: 'Hesap', sikayet: 'Şikâyet', diger: 'Diğer' }
@@ -38,7 +40,7 @@ function Login({ onDone }) {
       <Bot size={96} />
       <h1>V.E.T.R.I. <span>Desk</span></h1>
       <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />
-      <input placeholder="Şifre (en az 6 karakter)" type="password" value={f.password} minLength={6} required onChange={e => setF({ ...f, password: e.target.value })} />
+      <input placeholder={mode === 'register' ? 'Şifre (en az 8 karakter)' : 'Şifre'} type="password" value={f.password} minLength={mode === 'register' ? 8 : 1} required onChange={e => setF({ ...f, password: e.target.value })} />
       {needInvite && mode === 'register' && <input placeholder="Davet kodu" value={f.invite} required onChange={e => setF({ ...f, invite: e.target.value })} />}
       {err && <p className="err">{err}</p>}
       <button className="primary">{mode === 'login' ? 'Giriş yap' : 'Kayıt ol'}</button>
@@ -117,7 +119,7 @@ function Composer({ onCreated, onError }) {
   )
 }
 
-function Detail({ t, now, reload, onError, admin }) {
+function Detail({ t, now, reload, onError, admin, me }) {
   const [reply, setReply] = useState(t.reply || t.draft)
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
   const [time, cls] = sla(t, now)
@@ -131,6 +133,8 @@ function Detail({ t, now, reload, onError, admin }) {
       </div>
       <h2>#{t.id} {t.title}</h2>
       <p className="muted">{t.summary}</p>
+      {t.rating && <p className="muted">Müşteri puanı: <b>{'★'.repeat(t.rating)}{'☆'.repeat(5 - t.rating)}</b></p>}
+      <Assign t={t} me={me} reload={reload} onError={onError} />
       {t.chat_id && <Customer t={t} />}
       <h3>Müşteri mesajı</h3>
       <pre>{t.message}</pre>
@@ -147,6 +151,7 @@ function Detail({ t, now, reload, onError, admin }) {
         {admin && <button className="danger" onClick={() => confirm('Ticket silinsin mi?') && act('', { method: 'DELETE' })}>Sil</button>}
       </div>
       <Action t={t} reload={reload} onError={onError} admin={admin} />
+      <Notes t={t} onError={onError} />
       {t.sources.length > 0 && <>
         <h3>Kaynaklar</h3>
         {t.sources.map((s, i) => <details key={i}><summary>{s.doc}</summary><pre>{s.text}</pre></details>)}
@@ -180,7 +185,7 @@ function Dashboard({ stats, onError }) {
   return (
     <div className="dash">
       <div className="kpis">
-        {[['Açık', stats.open], ['SLA aşıldı', stats.overdue], ['İnsan bekliyor', stats.needs_human], ['Çözülen', stats.resolved]].map(([l, v]) => (
+        {[['Açık', stats.open], ['SLA aşıldı', stats.overdue], ['İnsan bekliyor', stats.needs_human], ['Çözülen', stats.resolved], ['Memnuniyet', stats.csat.avg ? `${stats.csat.avg}/5` : '—']].map(([l, v]) => (
           <div className="card kpi" key={l}><b>{v}</b><span>{l}</span></div>
         ))}
       </div>
@@ -299,7 +304,7 @@ export default function App() {
       <header>
         <div className="brand">V.E.T.R.I. <span>Desk</span></div>
         <nav>
-          {[['tickets', "Ticket'lar"], ['dash', 'Dashboard'], ...(admin ? [['orders', 'Siparişler'], ['docs', 'Kurallar'], ['admin', 'Yönetim']] : [])].map(([k, l]) => (
+          {[['tickets', "Ticket'lar"], ['dash', 'Dashboard'], ...(admin ? [['orders', 'Siparişler'], ['docs', 'Kurallar'], ['admin', 'Yönetim']] : []), ['account', 'Hesabım']].map(([k, l]) => (
             <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>
           ))}
         </nav>
@@ -321,7 +326,7 @@ export default function App() {
                   <li key={t.id}>
                     <button className={`item u-${t.urgency}${t.id === sel ? ' on' : ''}${t.status !== 'acik' ? ' closed' : ''}`} onClick={() => setSel(t.id)}>
                       <b>{t.title}</b>
-                      <span>{t.chat_id && 'Sohbet · '}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
+                      <span>{t.chat_id && 'Sohbet · '}{t.assignee_name && `@${t.assignee_name} · `}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
                     </button>
                   </li>
                 )
@@ -329,7 +334,7 @@ export default function App() {
             </ul>
           </section>
           {current
-            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} />
+            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} me={me} />
             : <div className="detail empty">Detay için bir ticket seç.</div>}
         </main>
       )}
@@ -337,6 +342,7 @@ export default function App() {
       {tab === 'docs' && <Docs onError={setError} />}
       {tab === 'orders' && <Orders onError={setError} me={me} />}
       {tab === 'admin' && <Admin me={me} onError={setError} />}
+      {tab === 'account' && <Account me={me} onError={setError} />}
       <Mascot alert={alert} onAlert={() => { setSel(alert.id); setTab('tickets'); clearAlert() }} />
     </div>
   )

@@ -6,6 +6,7 @@ const LBL = {
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -23,6 +24,11 @@ function Team({ me, onError }) {
     if (!confirm(`${m.username} silinsin mi? Oturumu hemen kapanır.`)) return
     try { await api('/team/' + m.id, { method: 'DELETE' }); load() } catch (x) { onError(x.message) }
   }
+  const reset = async m => {
+    const password = prompt(`${m.username} için yeni şifre (en az 8 karakter):`)
+    if (!password) return
+    try { await api(`/team/${m.id}/password`, { json: { password } }); alert('Şifre değişti, oturumları kapandı. Yeni şifreyi ona kendin ilet.') } catch (x) { onError(x.message) }
+  }
   return (
     <section className="card">
       <h3>Ekip</h3>
@@ -30,12 +36,12 @@ function Team({ me, onError }) {
       {rows.map(m => (
         <div className="row between" key={m.id}>
           <span>{m.username} <b className="chip">{ROLE[m.role]}{m.owner ? ' · sahip' : ''}</b></span>
-          {!m.owner && m.username !== me.username && <button className="danger" onClick={() => remove(m)}>Sil</button>}
+          {!m.owner && m.username !== me.username && <span className="row"><button onClick={() => reset(m)}>Şifre sıfırla</button><button className="danger" onClick={() => remove(m)}>Sil</button></span>}
         </div>
       ))}
       <form className="teamform" onSubmit={add}>
         <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />
-        <input placeholder="Şifre (en az 6)" type="password" value={f.password} minLength={6} required onChange={e => setF({ ...f, password: e.target.value })} />
+        <input placeholder="Şifre (en az 8)" type="password" value={f.password} minLength={8} required onChange={e => setF({ ...f, password: e.target.value })} />
         <select value={f.role} onChange={e => setF({ ...f, role: e.target.value })}>
           <option value="agent">Temsilci</option><option value="admin">Yönetici</option>
         </select>

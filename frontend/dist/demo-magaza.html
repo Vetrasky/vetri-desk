@@ -26,15 +26,6 @@
     <div class="item"><i></i><b>27" Monitör</b>6.900 TL</div>
   </div>
 </main>
-<script>
-  var t = new URLSearchParams(location.search).get('t');
-  if (t) {
-    var s = document.createElement('script');
-    s.src = '/widget.js'; s.async = true; s.setAttribute('data-token', t);
-    document.body.appendChild(s);
-  } else {
-    document.getElementById('note').textContent = 'Adreste ?t=<portal kodu> yok. Paneldeki Siparişler > Mağaza entegrasyonu bölümünden "Örnek mağaza sayfasını aç" bağlantısını kullan.';
-  }
-</script>
+<script src="/demo-magaza.js"></script>
 </body>
 </html>
