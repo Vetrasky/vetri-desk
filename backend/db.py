@@ -49,6 +49,8 @@ CREATE INDEX IF NOT EXISTS msgs_chat ON chat_msgs(chat_id);
 # Eski data.db dosyalarına sonradan eklenen sütunlar
 COLUMNS = (
     ("users", "portal", "TEXT"), ("users", "apikey", "TEXT"),
+    ("users", "totp", "TEXT"), ("users", "totp_new", "TEXT"), ("users", "totp_last", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "recovery", "TEXT NOT NULL DEFAULT '[]'"),
     ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),

@@ -177,3 +177,6 @@ select { font: inherit; color: inherit; border-radius: 10px; border: 1px solid v
 .alt { margin-top: 8px; }
 .alt summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .link { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0; }
+
+.recovery { border: 1px dashed var(--yuksek); border-radius: 12px; padding: 12px; margin: 8px 0; }
+.recovery code, .secret { display: block; overflow-wrap: anywhere; letter-spacing: .05em; user-select: all; }

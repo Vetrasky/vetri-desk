@@ -15,7 +15,7 @@ export async function api(path, { json, file, method } = {}) {
   if (file) { opt.body = new FormData(); opt.body.append('file', file, file.name) }
   const r = await fetch('/api' + path, opt)
   const data = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Girdiğin bilgileri kontrol et.')
+  if (!r.ok) throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : 'Girdiğin bilgileri kontrol et.'), { data })
   return data
 }
 
@@ -27,13 +27,16 @@ export function useOrigin() {
 
 function Login({ onDone }) {
   const [mode, setMode] = useState('login')
-  const [f, setF] = useState({ username: '', password: '', invite: '' })
+  const [f, setF] = useState({ username: '', password: '', invite: '', code: '' })
+  const [needCode, setNeedCode] = useState(false)
   const [err, setErr] = useState('')
   const [needInvite, setNeedInvite] = useState(false)
   useEffect(() => { api('/config').then(c => setNeedInvite(c.invite)).catch(() => {}) }, [])
   const submit = async e => {
     e.preventDefault()
-    try { await api('/' + mode, { json: f }); onDone() } catch (x) { setErr(x.message) }
+    try { await api('/' + mode, { json: f }); onDone() } catch (x) {
+      if (x.data?.need_code) { setNeedCode(true); setErr('') } else setErr(x.message)
+    }
   }
   return (
     <form className="login" onSubmit={submit}>
@@ -41,6 +44,7 @@ function Login({ onDone }) {
       <h1>V.E.T.R.I. <span>Desk</span></h1>
       <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />
       <input placeholder={mode === 'register' ? 'Şifre (en az 8 karakter)' : 'Şifre'} type="password" value={f.password} minLength={mode === 'register' ? 8 : 1} required onChange={e => setF({ ...f, password: e.target.value })} />
+      {needCode && mode === 'login' && <input placeholder="Doğrulama kodu (6 hane) ya da kurtarma kodu" autoComplete="one-time-code" autoFocus value={f.code} required onChange={e => setF({ ...f, code: e.target.value })} />}
       {needInvite && mode === 'register' && <input placeholder="Davet kodu" value={f.invite} required onChange={e => setF({ ...f, invite: e.target.value })} />}
       {err && <p className="err">{err}</p>}
       <button className="primary">{mode === 'login' ? 'Giriş yap' : 'Kayıt ol'}</button>

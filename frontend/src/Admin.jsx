@@ -6,7 +6,7 @@ const LBL = {
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
-  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -29,14 +29,18 @@ function Team({ me, onError }) {
     if (!password) return
     try { await api(`/team/${m.id}/password`, { json: { password } }); alert('Şifre değişti, oturumları kapandı. Yeni şifreyi ona kendin ilet.') } catch (x) { onError(x.message) }
   }
+  const reset2fa = async m => {
+    if (!confirm(`${m.username} için iki adımlı doğrulama kapatılsın mı? Oturumu kapanır.`)) return
+    try { await api(`/team/${m.id}/2fa/reset`, { method: 'POST' }); load() } catch (x) { onError(x.message) }
+  }
   return (
     <section className="card">
       <h3>Ekip</h3>
       <p className="muted">Temsilci: ticket'ları görür, cevaplar, çözer. Sipariş, kurallar, para işlemi ve ayarlara erişemez. Yönetici: her şey.</p>
       {rows.map(m => (
         <div className="row between" key={m.id}>
-          <span>{m.username} <b className="chip">{ROLE[m.role]}{m.owner ? ' · sahip' : ''}</b></span>
-          {!m.owner && m.username !== me.username && <span className="row"><button onClick={() => reset(m)}>Şifre sıfırla</button><button className="danger" onClick={() => remove(m)}>Sil</button></span>}
+          <span>{m.username} <b className="chip">{ROLE[m.role]}{m.owner ? ' · sahip' : ''}</b>{m.totp && <b className="chip">2FA</b>}</span>
+          {!m.owner && m.username !== me.username && <span className="row"><button onClick={() => reset(m)}>Şifre sıfırla</button>{m.totp && <button onClick={() => reset2fa(m)}>2FA sıfırla</button>}<button className="danger" onClick={() => remove(m)}>Sil</button></span>}
         </div>
       ))}
       <form className="teamform" onSubmit={add}>

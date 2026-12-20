@@ -43,7 +43,7 @@ ufw default deny incoming && ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 4
 
 ## Bu sürümün sınırları (büyük kurumsal kullanım için)
 - **Veritabanı SQLite (tek dosya):** tek sunucuda küçük-orta trafik için yeterli; çok sunuculu ya da çok yüksek trafik için PostgreSQL'e geçmek gerekir. Henüz yapılmadı.
-- **Giriş:** kullanıcı adı + şifre. SSO (Google/Microsoft) ve iki adımlı doğrulama yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "şifremi unuttum" e-postası yok.
+- **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). Zorunlu kılma ayarı yok. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. SSO (Google/Microsoft) yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "şifremi unuttum" e-postası yok.
 - **Müşteri girişi:** SMTP tanımlıysa e-postaya gelen 6 haneli kodla giriş açılır (`SMTP_*` değişkenleri, `.env.example`). `OTP_ONLY=1` ile sipariş no + e-posta girişi tamamen kapatılır; kapatmazsan sipariş numarası tahmin edilebilen mağazalarda zayıf kalır. Gerçek bir SMTP sunucusuyla henüz denenmedi, yalnızca sahte sunucuyla.
 - Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
 

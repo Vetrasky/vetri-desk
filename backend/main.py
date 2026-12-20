@@ -17,6 +17,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
@@ -24,7 +25,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, rag, seed, shield  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, rag, seed, shield, twofa  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -71,6 +72,7 @@ class Login(BaseModel):
     username: str = Field(min_length=3, max_length=40)
     password: str = Field(min_length=1, max_length=200)
     invite: str = Field("", max_length=100)
+    code: str = Field("", max_length=20)  # 2FA kodu ya da kurtarma kodu
 
 
 class Register(Login):
@@ -116,19 +118,70 @@ def _set_password(uid, password):
 class PwChange(BaseModel):
     old: str = Field(min_length=1, max_length=200)
     new: str = Field(min_length=8, max_length=200)
+    code: str = Field("", max_length=20)
 
 
 @app.post("/api/password")
 def password_change(body: PwChange, w: dict = Depends(who), session: str | None = Cookie(None)):
     key = f"pw:{w['id']}"
     guard.check(key, 10, 900)
-    row = db.query("SELECT salt, pw FROM users WHERE id=?", w["id"])[0]
-    if not hmac.compare_digest(row["pw"], _hash(body.old, row["salt"])):
+    row = db.query("SELECT * FROM users WHERE id=?", w["id"])[0]
+    if not hmac.compare_digest(row["pw"], _hash(body.old, row["salt"])) or (row["totp"] and not _second_factor(row, body.code)):
         guard.hit(key)
-        raise HTTPException(401, "Mevcut şifre hatalı.")
+        raise HTTPException(401, "Mevcut şifre ya da doğrulama kodu hatalı.")
     _set_password(w["id"], body.new)
     db.run("DELETE FROM sessions WHERE user_id=? AND token!=?", w["id"], core.digest(session))  # diğer cihazların oturumu kapanır
     core.audit(w["org"], w["username"], "password.change")
+    return {"ok": True}
+
+
+class Code(BaseModel):
+    code: str = Field(min_length=1, max_length=20)
+
+
+class Disable(Code):
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/2fa/setup")
+def twofa_setup(w: dict = Depends(who)):
+    if db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]:
+        raise HTTPException(409, "İki adımlı doğrulama zaten açık.")
+    secret = twofa.new_secret()
+    db.run("UPDATE users SET totp_new=? WHERE id=?", secret, w["id"])
+    return {"secret": secret, "uri": f"otpauth://totp/VETRI%20Desk:{w['username']}?secret={secret}&issuer=VETRI%20Desk"}
+
+
+@app.post("/api/2fa/enable")
+def twofa_enable(body: Code, w: dict = Depends(who)):
+    key = f"2fa:{w['id']}"
+    guard.check(key, 10, 900)
+    row = db.query("SELECT totp_new FROM users WHERE id=?", w["id"])[0]
+    if not row["totp_new"]:
+        raise HTTPException(409, "Önce kurulumu başlat.")
+    n = twofa.check(row["totp_new"], body.code.strip(), 0)
+    if not n:
+        guard.hit(key)
+        raise HTTPException(401, "Kod hatalı. Uygulamadaki güncel 6 haneli kodu gir.")
+    codes = twofa.recovery_codes()
+    db.run("UPDATE users SET totp=totp_new, totp_new=NULL, totp_last=?, recovery=? WHERE id=?",
+           n, json.dumps([core.digest(c) for c in codes]), w["id"])
+    core.audit(w["org"], w["username"], "2fa.enable")
+    return {"recovery": codes}
+
+
+@app.post("/api/2fa/disable")
+def twofa_disable(body: Disable, w: dict = Depends(who)):
+    key = f"2fa:{w['id']}"
+    guard.check(key, 10, 900)
+    row = db.query("SELECT * FROM users WHERE id=?", w["id"])[0]
+    if not row["totp"]:
+        raise HTTPException(409, "İki adımlı doğrulama açık değil.")
+    if not hmac.compare_digest(row["pw"], _hash(body.password, row["salt"])) or not _second_factor(row, body.code):
+        guard.hit(key)
+        raise HTTPException(401, "Şifre ya da kod hatalı.")
+    db.run("UPDATE users SET totp=NULL, totp_new=NULL, totp_last=0, recovery='[]' WHERE id=?", w["id"])
+    core.audit(w["org"], w["username"], "2fa.disable")
     return {"ok": True}
 
 
@@ -147,6 +200,20 @@ def register(body: Register, request: Request, response: Response):
     return {"ok": True}
 
 
+def _second_factor(user, code):
+    """TOTP ya da kurtarma kodu doğruysa True ve kodu tüketir (tek kullanımlık, yarış durumunda da)."""
+    code = code.strip().lower()
+    n = twofa.check(user["totp"], code, user["totp_last"])
+    if n:
+        return bool(db.run("UPDATE users SET totp_last=? WHERE id=? AND totp_last<?", n, user["id"], n))
+    left = json.loads(user["recovery"])
+    if core.digest(code) in left:
+        old = user["recovery"]
+        left.remove(core.digest(code))
+        return bool(db.run("UPDATE users SET recovery=? WHERE id=? AND recovery=?", json.dumps(left), user["id"], old))
+    return False
+
+
 @app.post("/api/login")
 def login(body: Login, request: Request, response: Response):
     keys = [f"agent:{guard.ip(request)}:{body.username.lower()}", f"agent:{guard.ip(request)}"]  # kullanıcı başına ve IP başına
@@ -159,6 +226,13 @@ def login(body: Login, request: Request, response: Response):
         for key in keys:
             guard.hit(key)
         raise HTTPException(401, "Kullanıcı adı veya şifre hatalı.")
+    if rows[0]["totp"]:
+        if not body.code:  # şifre doğruydu; ikinci adım istenir (yanlış şifreyle buraya gelinmez)
+            return JSONResponse({"detail": "Doğrulama kodu gerekli.", "need_code": True}, status_code=401)
+        if not _second_factor(rows[0], body.code):
+            for key in keys:
+                guard.hit(key)
+            raise HTTPException(401, "Doğrulama kodu hatalı.")
     _start_session(request, response, rows[0]["id"])
     core.audit(rows[0]["org"] or rows[0]["id"], rows[0]["username"], "login", guard.ip(request))
     return {"ok": True}
@@ -178,6 +252,7 @@ def me(w: dict = Depends(who)):
     db.run("UPDATE users SET apikey=? WHERE id=? AND apikey IS NULL", secrets.token_urlsafe(24), org)
     biz = db.query("SELECT username, portal, apikey FROM users WHERE id=?", org)[0]
     return {"id": w["id"], "username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
+            "totp": bool(db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]),
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
 
 
@@ -198,7 +273,8 @@ class Member(BaseModel):
 
 @app.get("/api/team")
 def team_list(w: dict = Depends(admin)):
-    return db.query("SELECT id, username, role, org IS NULL AS owner FROM users WHERE id=?1 OR org=?1 ORDER BY id", w["org"])
+    rows = db.query("SELECT id, username, role, org IS NULL AS owner, totp IS NOT NULL AS totp FROM users WHERE id=?1 OR org=?1 ORDER BY id", w["org"])
+    return [{**r, "owner": bool(r["owner"]), "totp": bool(r["totp"])} for r in rows]
 
 
 @app.post("/api/team")
@@ -240,6 +316,18 @@ def team_password(mid: int, body: PwReset, w: dict = Depends(admin)):
     _set_password(mid, body.password)
     db.run("DELETE FROM sessions WHERE user_id=?", mid)
     core.audit(w["org"], w["username"], "password.reset", rows[0]["username"])
+    return {"ok": True}
+
+
+@app.post("/api/team/{mid}/2fa/reset")
+def team_2fa_reset(mid: int, w: dict = Depends(admin)):
+    """Telefonunu kaybeden ekip üyesi için: iki adımlı doğrulama kapanır, oturumları sonlanır."""
+    rows = db.query("SELECT username FROM users WHERE id=? AND org=?", mid, w["org"])
+    if not rows:
+        raise HTTPException(404, "Ekip üyesi bulunamadı.")
+    db.run("UPDATE users SET totp=NULL, totp_new=NULL, totp_last=0, recovery='[]' WHERE id=?", mid)
+    db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    core.audit(w["org"], w["username"], "2fa.reset", rows[0]["username"])
     return {"ok": True}
 
 

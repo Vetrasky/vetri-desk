@@ -9,7 +9,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, main, rag, shield
+from backend import ai, core, customer, db, evalset, mail, main, rag, shield, twofa
 
 REAL_EXPAND = ai.expand
 
@@ -864,7 +864,7 @@ def test_team_removal_ends_sessions_and_is_per_business():
     assert a.delete(f"/api/team/{mid}").status_code == 200
     assert agent.get("/api/tickets").status_code == 401
     assert TestClient(main.app).post("/api/login", json={"username": "ayse", "password": "secret12"}).status_code == 401
-    assert b.get("/api/team").json() == [{"id": b.get("/api/team").json()[0]["id"], "username": "veli", "role": "admin", "owner": True}]
+    assert b.get("/api/team").json() == [{"id": b.get("/api/team").json()[0]["id"], "username": "veli", "role": "admin", "owner": True, "totp": False}]
 
 
 def test_team_validation():
@@ -1415,3 +1415,92 @@ def test_shield_memory_is_bounded_by_purging_stale_entries(monkeypatch):
         shield._reqs[f"ip{i}"].append(old)
     TestClient(main.app).get("/api/config")
     assert len(shield._reqs) < 100
+
+
+# ---------- v7: iki adımlı doğrulama (TOTP) ----------
+def test_totp_matches_rfc6238_vector():
+    assert twofa.code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59 // 30) == "287082"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """twofa.step() saatini elle ilerletmek için."""
+    now = [1_000_000]
+    monkeypatch.setattr(twofa, "step", lambda: now[0])
+    return now
+
+
+def enroll(c, clock):
+    secret = c.post("/api/2fa/setup").json()["secret"]
+    r = c.post("/api/2fa/enable", json={"code": twofa.code(secret, clock[0])})
+    assert r.status_code == 200, r.text
+    return secret, r.json()["recovery"]
+
+
+def test_two_factor_login_flow(clock):
+    c = client("ali")
+    assert c.get("/api/me").json()["totp"] is False
+    setup = c.post("/api/2fa/setup").json()
+    assert setup["uri"].startswith("otpauth://totp/") and setup["secret"] in setup["uri"]
+    assert c.post("/api/2fa/enable", json={"code": "000000"}).status_code == 401
+    secret, recovery = enroll(c, clock)
+    assert len(recovery) == 8 and c.get("/api/me").json()["totp"] is True and "secret" not in c.get("/api/me").text
+    assert c.post("/api/2fa/setup").status_code == 409
+    anon = TestClient(main.app)
+    login = lambda **extra: anon.post("/api/login", json={"username": "ali", "password": "secret12", **extra})
+    r = login()
+    assert r.status_code == 401 and r.json()["need_code"] is True and anon.get("/api/me").status_code == 401
+    assert anon.post("/api/login", json={"username": "ali", "password": "yanlis123"}).json().get("need_code") is None  # yanlış şifre 2FA'yı belli etmez
+    assert login(code="000000").status_code == 401
+    clock[0] += 1
+    good = twofa.code(secret, clock[0])
+    assert login(code=good).status_code == 200 and anon.get("/api/me").status_code == 200
+    assert login(code=good).status_code == 401                      # aynı kod ikinci kez kullanılamaz
+    clock[0] += 1
+    assert login(code=twofa.code(secret, clock[0])).status_code == 200
+    assert login(code=recovery[0]).status_code == 200                 # kurtarma kodu
+    assert login(code=recovery[0]).status_code == 401                 # tek kullanımlık
+    assert login(code=recovery[1].upper()).status_code == 200         # büyük/küçük harf fark etmez
+    assert db.query("SELECT recovery FROM users")[0]["recovery"].count(recovery[2]) == 0   # kurtarma kodları düz saklanmaz
+
+
+def test_two_factor_codes_are_throttled(clock):
+    c = client("ali")
+    enroll(c, clock)
+    anon = TestClient(main.app)
+    codes = [anon.post("/api/login", json={"username": "ali", "password": "secret12", "code": "000000"}).status_code for _ in range(11)]
+    assert codes[:10] == [401] * 10 and codes[10] == 429
+
+
+def test_two_factor_guards_password_change_and_disable(clock):
+    c = client("ali")
+    secret, _ = enroll(c, clock)
+    assert c.post("/api/password", json={"old": "secret12", "new": "yeni-sifre1"}).status_code == 401
+    clock[0] += 1
+    assert c.post("/api/password", json={"old": "secret12", "new": "yeni-sifre1", "code": twofa.code(secret, clock[0])}).status_code == 200
+    assert c.post("/api/2fa/disable", json={"password": "yeni-sifre1", "code": "000000"}).status_code == 401
+    assert c.post("/api/2fa/disable", json={"password": "yanlis123", "code": twofa.code(secret, clock[0] + 1)}).status_code == 401
+    clock[0] += 1
+    assert c.post("/api/2fa/disable", json={"password": "yeni-sifre1", "code": twofa.code(secret, clock[0])}).status_code == 200
+    assert c.get("/api/me").json()["totp"] is False
+    assert TestClient(main.app).post("/api/login", json={"username": "ali", "password": "yeni-sifre1"}).status_code == 200
+    assert {"2fa.enable", "2fa.disable"} <= {e["action"] for e in c.get("/api/audit").json()}
+
+
+def test_admin_resets_member_two_factor(clock):
+    owner = client("ali")
+    agent = team(owner)
+    secret, _ = enroll(agent, clock)
+    mid = ids(owner)["ayse"]
+    assert next(m for m in owner.get("/api/team").json() if m["id"] == mid)["totp"] is True
+    assert client("veli").post(f"/api/team/{mid}/2fa/reset").status_code == 404
+    assert agent.post(f"/api/team/{mid}/2fa/reset").status_code == 403
+    assert owner.post(f"/api/team/{mid}/2fa/reset").status_code == 200
+    assert agent.get("/api/me").status_code == 401                   # eski oturum kapanır
+    assert TestClient(main.app).post("/api/login", json={"username": "ayse", "password": "secret12"}).status_code == 200
+    assert "2fa.reset" in {e["action"] for e in owner.get("/api/audit").json()}
+
+
+def test_enable_requires_setup_first():
+    c = client("ali")
+    assert c.post("/api/2fa/enable", json={"code": "123456"}).status_code == 409
