@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import ai, db, rag, webhooks
 
+URG_TR = {"kritik": "Kritik", "yuksek": "Yüksek", "orta": "Orta", "dusuk": "Düşük"}
 SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}  # varsayılan; işletme Ayarlar'dan değiştirebilir
 VOUCHER_MAX = 500
 EMAIL = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"

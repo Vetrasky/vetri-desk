@@ -95,7 +95,7 @@ export function Bot({ size = 64 }) {
 }
 
 function sla(t, now) {
-  if (t.status !== 'acik') return [t.status === 'kapali' ? 'Kapatıldı' : 'Yanıtlandı', 'done']
+  if (t.status !== 'acik') return [t.merged_into ? `#${t.merged_into} ile birleştirildi` : t.status === 'kapali' ? 'Kapatıldı' : 'Yanıtlandı', 'done']
   const s = t.due - now / 1000, a = Math.abs(s)
   const txt = a >= 3600 ? `${Math.floor(a / 3600)} sa ${Math.floor(a % 3600 / 60)} dk` : `${Math.floor(a / 60)} dk`
   return s < 0 ? [`${txt} gecikti`, 'late'] : [`${txt} kaldı`, '']
@@ -151,10 +151,15 @@ function Composer({ onCreated, onError }) {
   )
 }
 
-function Detail({ t, now, reload, onError, admin, me }) {
+function Detail({ t, now, reload, onError, admin, me, tickets, onSelect }) {
   const [reply, setReply] = useState(t.reply || t.draft)
   const [byMail, setByMail] = useState(false)
   const [canned, setCanned] = useState([])
+  const [hist, setHist] = useState([])
+  const [into, setInto] = useState('')
+  useEffect(() => { api(`/tickets/${t.id}/history`).then(setHist).catch(() => {}) }, [t.id])
+  const mergeTargets = tickets.filter(x => x.id !== t.id && x.status === 'acik').sort((x, y) => (y.email === t.email && !!t.email) - (x.email === t.email && !!t.email))
+  const merge = async () => { try { await api(`/tickets/${t.id}/merge`, { json: { into: Number(into) } }); onSelect(Number(into)); reload() } catch (x) { onError(x.message) } }
   useEffect(() => { t.status === 'acik' && api('/canned').then(setCanned).catch(() => {}) }, [t.status])
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
   const [time, cls] = sla(t, now)
@@ -172,6 +177,11 @@ function Detail({ t, now, reload, onError, admin, me }) {
       {t.rating && <p className="muted">Müşteri puanı: <b>{'★'.repeat(t.rating)}{'☆'.repeat(5 - t.rating)}</b></p>}
       <Assign t={t} me={me} reload={reload} onError={onError} />
       {t.chat_id && <Customer t={t} />}
+      {hist.length > 0 && (
+        <details className="history"><summary>Müşterinin diğer talepleri ({hist.length})</summary>
+          {hist.map(h => <button key={h.id} className="link" onClick={() => onSelect(h.id)}>#{h.id} {h.title} · {h.merged_into ? 'birleştirildi' : { acik: 'açık', cozuldu: 'yanıtlandı', kapali: 'kapatıldı' }[h.status]}{h.rating ? ` · ${'★'.repeat(h.rating)}` : ''}</button>)}
+        </details>
+      )}
       <h3>Müşteri mesajı</h3>
       <pre>{t.message}</pre>
       {t.chat_id && <Transcript t={t} />}
@@ -191,6 +201,15 @@ function Detail({ t, now, reload, onError, admin, me }) {
         {t.status === 'cozuldu' && <button onClick={() => act('/close', { method: 'POST' })}>Kapat</button>}
         {t.status === 'acik' && t.email && me.mail && <label className="row"><input type="checkbox" checked={byMail} onChange={e => setByMail(e.target.checked)} /> Müşteriye e-posta ile de gönder</label>}
         <button onClick={() => navigator.clipboard.writeText(reply)}>Kopyala</button>
+        {t.status === 'acik' && mergeTargets.length > 0 && (
+          <span className="row">
+            <select aria-label="Birleştirilecek ticket" value={into} onChange={e => setInto(e.target.value)}>
+              <option value="">Başka ticket'a birleştir…</option>
+              {mergeTargets.map(x => <option key={x.id} value={x.id}>#{x.id} {x.title.slice(0, 40)}{x.email === t.email && t.email ? ' (aynı müşteri)' : ''}</option>)}
+            </select>
+            <button disabled={!into} onClick={merge}>Birleştir</button>
+          </span>
+        )}
         {admin && <button className="danger" onClick={() => confirm('Ticket silinsin mi?') && act('', { method: 'DELETE' })}>Sil</button>}
       </div>
       <Action t={t} reload={reload} onError={onError} admin={admin} />
@@ -395,7 +414,7 @@ export default function App() {
             </ul>
           </section>
           {current
-            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} me={me} />
+            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} me={me} tickets={tickets} onSelect={setSel} />
             : <div className="detail empty">Detay için bir ticket seç.</div>}
         </main>
       )}

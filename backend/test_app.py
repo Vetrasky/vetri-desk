@@ -11,7 +11,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, inbox, main, rag, shield, sso, twofa, webhooks
+from backend import ai, core, customer, db, evalset, mail, inbox, main, rag, shield, sla, sso, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -2270,3 +2270,109 @@ def test_inbox_polls_a_real_imap_conversation(monkeypatch):
     with pytest.raises(inbox.imaplib.IMAP4.error):
         inbox.poll_once()
     srv.srv.shutdown()
+
+
+# ---------- SLA aşımı uyarısı ----------
+def overdue(tid):
+    db.run("UPDATE tickets SET due=? WHERE id=?", time.time() - 60, tid)
+
+
+def test_overdue_ticket_notifies_admins_once(monkeypatch, hooks):
+    sent = mailbox(monkeypatch)
+    c = client("ali")
+    c.post("/api/email", json={"email": "ali@firma.com", "password": "secret12"})
+    agent = team(c)
+    agent.post("/api/email", json={"email": "ayse@firma.com", "password": "secret12"})
+    c.post("/api/webhooks", json={"url": "https://hook.example.com/x"})
+    fake(monkeypatch, title="Para iadesi bekliyor", urgency="kritik")
+    t, late = new(c), new(c)
+    overdue(t["id"])
+    assert sla.check_once() == 1
+    assert [(to, subj) for to, subj, _ in sent] == [("ali@firma.com", "SLA aşıldı: 1 ticket")]  # temsilciye gitmez
+    assert f"#{t['id']} Para iadesi bekliyor (Kritik)" in sent[0][2]
+    assert [e for _, _, e in hooks].count("ticket.overdue") == 1 and any(a["action"] == "sla.overdue" for a in c.get("/api/audit").json())
+    assert sla.check_once() == 0 and len(sent) == 1  # aynı ticket ikinci kez bildirilmez
+    overdue(late["id"])
+    assert sla.check_once() == 1 and len(sent) == 2
+
+
+def test_overdue_skips_answered_tickets_and_rearms_on_reopen(monkeypatch, hooks):
+    sent = mailbox(monkeypatch)
+    c = client("ali")
+    c.post("/api/email", json={"email": "ali@firma.com", "password": "secret12"})
+    fake(monkeypatch)
+    t = new(c)
+    c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x"})
+    overdue(t["id"])
+    assert sla.check_once() == 0
+    c.post(f"/api/tickets/{t['id']}/reopen")
+    assert sla.check_once() == 1
+    assert sla.check_once() == 0
+    c.put("/api/settings", json={"sla": {**main.SLA_HOURS, "orta": 1}})  # süre değişince yeniden kurulur
+    assert db.query("SELECT overdue_notified FROM tickets")[0]["overdue_notified"] is None
+    assert len(sent) == 1
+
+
+def test_overdue_without_mail_config_still_marks_and_emits(monkeypatch, hooks):
+    c = client("ali")
+    c.post("/api/webhooks", json={"url": "https://hook.example.com/x"})
+    fake(monkeypatch)
+    t = new(c)
+    overdue(t["id"])
+    assert sla.check_once() == 1 and "ticket.overdue" in [e for _, _, e in hooks]
+
+
+# ---------- ticket birleştirme ve müşteri geçmişi ----------
+def test_merge_moves_message_and_notes_and_closes_source(monkeypatch):
+    c = client("ali")
+    agent = team(c)
+    fake(monkeypatch, title="Kargo")
+    a, b = new(c), new(c)
+    c.post(f"/api/tickets/{a['id']}/notes", json={"text": "kargo firmasını aradım"})
+    r = agent.post(f"/api/tickets/{a['id']}/merge", json={"into": b["id"]})
+    assert r.status_code == 200 and f"#{a['id']} ile birleştirildi" in r.json()["message"]
+    src = [t for t in c.get("/api/tickets").json() if t["id"] == a["id"]][0]
+    assert src["status"] == "kapali" and src["merged_into"] == b["id"]
+    assert [n["text"] for n in c.get(f"/api/tickets/{b['id']}/notes").json()] == ["kargo firmasını aradım"]
+    stats = c.get("/api/stats").json()
+    assert stats["open"] == 1 and stats["resolved"] == 0  # birleştirilen "çözülen" sayılmaz
+    assert any(x["action"] == "ticket.merge" for x in c.get("/api/audit").json())
+    rows = list(csv.reader(c.get("/api/report.csv").content.decode("utf-8-sig").splitlines(), delimiter=";"))
+    assert [r[6] for r in rows[1:]] == ["birleştirildi", "açık"]
+    assert c.post(f"/api/tickets/{a['id']}/reopen").json()["merged_into"] is None
+
+
+def test_merge_rules(monkeypatch):
+    c, other = client("ali"), client("veli")
+    fake(monkeypatch)
+    a, b = new(c), new(c)
+    foreign = new(other)
+    assert c.post(f"/api/tickets/{a['id']}/merge", json={"into": a["id"]}).status_code == 422
+    assert c.post(f"/api/tickets/{a['id']}/merge", json={"into": foreign["id"]}).status_code == 404  # başka işletmeye birleştirilemez
+    assert c.post(f"/api/tickets/{a['id']}/merge", json={"into": 9999}).status_code == 404
+    c.post(f"/api/tickets/{b['id']}/resolve", json={"reply": "x"})
+    assert c.post(f"/api/tickets/{a['id']}/merge", json={"into": b["id"]}).status_code == 409  # hedef açık olmalı
+    assert c.post(f"/api/tickets/{b['id']}/merge", json={"into": a["id"]}).status_code == 409  # kaynak açık olmalı
+    assert TestClient(main.app).post(f"/api/tickets/{a['id']}/merge", json={"into": b["id"]}).status_code == 401
+
+
+def test_merged_chat_ticket_cannot_be_rated_and_history_lists_same_customer(monkeypatch):
+    c, tk = seeded()
+    cust = cust_login(tk).json()["token"]
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="İletildi.", sources=())
+    say(tk, "iade istiyorum", cust=cust)
+    chat_ticket = c.get("/api/tickets").json()[0]
+    other = new(c)
+    assert c.get(f"/api/tickets/{chat_ticket['id']}/history").json() == []  # başka talebi yok
+    db.run("UPDATE tickets SET email=? WHERE id=?", chat_ticket["email"], other["id"])
+    hist = c.get(f"/api/tickets/{chat_ticket['id']}/history").json()
+    assert [h["id"] for h in hist] == [other["id"]]
+    assert c.get(f"/api/tickets/{other['id']}/history").json()[0]["id"] == chat_ticket["id"]
+    assert client("veli").get(f"/api/tickets/{chat_ticket['id']}/history").status_code == 404
+    chat = db.query("SELECT * FROM chats WHERE ticket_id=?", chat_ticket["id"])[0]
+    db.run("UPDATE tickets SET status='cozuldu' WHERE id=?", chat_ticket["id"])
+    assert customer._rateable(chat) is True
+    db.run("UPDATE tickets SET status='acik' WHERE id=?", chat_ticket["id"])
+    c.post(f"/api/tickets/{chat_ticket['id']}/merge", json={"into": other["id"]})
+    assert customer._rateable(chat) is False  # birleştirilen ticket "çözüldü" gibi puanlanamaz

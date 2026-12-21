@@ -14,11 +14,11 @@ import httpx
 
 from . import db
 
-EVENTS = ("ticket.created", "ticket.resolved", "ticket.closed")
+EVENTS = ("ticket.created", "ticket.resolved", "ticket.closed", "ticket.overdue")
 DELAYS = (1, 5)  # başarısız denemeler arası bekleme (sn); 3 deneme
 MAX_HOOKS = 10
 POOL = ThreadPoolExecutor(4)
-LABEL = {"ticket.created": "Yeni ticket", "ticket.resolved": "Ticket yanıtlandı", "ticket.closed": "Ticket kapatıldı"}
+LABEL = {"ticket.created": "Yeni ticket", "ticket.resolved": "Ticket yanıtlandı", "ticket.closed": "Ticket kapatıldı", "ticket.overdue": "SLA aşıldı"}
 URG = {"kritik": "Kritik", "yuksek": "Yüksek", "orta": "Orta", "dusuk": "Düşük"}
 
 

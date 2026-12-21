@@ -24,7 +24,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, inbox, mail, publicapi, rag, seed, shield, sso, twofa, webhooks  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, inbox, mail, publicapi, rag, seed, shield, sla, sso, twofa, webhooks  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -531,7 +531,7 @@ def settings_put(body: SettingsIn, w: dict = Depends(admin)):
     data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance, "require_2fa": body.require_2fa})
     db.run("INSERT INTO settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data", uid, data)
     for urgency, hours in body.sla.items():  # açık ticket'ların bitiş zamanı yeni süreye göre yeniden hesaplanır
-        db.run("UPDATE tickets SET due=created+? WHERE user_id=? AND status='acik' AND urgency=?", hours * 3600, uid, urgency)
+        db.run("UPDATE tickets SET due=created+?, overdue_notified=NULL WHERE user_id=? AND status='acik' AND urgency=?", hours * 3600, uid, urgency)
     core.audit(uid, w["username"], "settings.update", "SLA " + "/".join(str(body.sla[k]) for k in SLA_HOURS) + f" sa, {len(routes)} yönlendirme, dengeli={'açık' if body.balance else 'kapalı'}, 2FA zorunlu={'evet' if body.require_2fa else 'hayır'}")
     return core.settings(uid)
 
@@ -674,7 +674,7 @@ def report_csv(days: int = 30, uid: int = Depends(user)):
     for t in rows:
         done = t["resolved"]
         w.writerow([t["id"], time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["created"])), _cell(t["title"]), t["category"], t["urgency"], t["sentiment"],
-                    {"acik": "açık", "cozuldu": "yanıtlandı", "kapali": "kapatıldı"}[t["status"]], _cell(t["assignee_name"]),
+                    "birleştirildi" if t["merged_into"] else {"acik": "açık", "cozuldu": "yanıtlandı", "kapali": "kapatıldı"}[t["status"]], _cell(t["assignee_name"]),
                     round((done - t["created"]) / 3600, 1) if done else "", "evet" if (done or now) > t["due"] else "hayır", t["rating"] or ""])
     return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="ticket-raporu.csv"'})
@@ -746,6 +746,38 @@ def resolve(tid: int, body: Resolve, tasks: BackgroundTasks, w: dict = Depends(w
     return _one(tid, uid)
 
 
+class Merge(BaseModel):
+    into: int
+
+
+@app.post("/api/tickets/{tid}/merge")
+def merge(tid: int, body: Merge, w: dict = Depends(who)):
+    """Tekrar eden ticket'ı başka bir açık ticket'ın içine katar: mesaj ve iç notlar hedefe taşınır, kaynak kapanır."""
+    uid = w["org"]
+    if body.into == tid:
+        raise HTTPException(422, "Ticket kendisiyle birleştirilemez.")
+    src, dst = _one(tid, uid), _one(body.into, uid)
+    if src["status"] != "acik" or dst["status"] != "acik":
+        raise HTTPException(409, "Yalnızca açık ticket'lar birleştirilebilir.")
+    with db.tx(immediate=True) as t:
+        if not t.run("UPDATE tickets SET status='kapali', merged_into=?, reply=?, resolved=? WHERE id=? AND user_id=? AND status='acik'",
+                     body.into, f"#{body.into} ile birleştirildi.", time.time(), tid, uid):
+            raise HTTPException(409, "Ticket artık açık değil.")
+        t.run("UPDATE tickets SET message=substr(message||?,1,8000) WHERE id=? AND user_id=?", f"\n\n— #{tid} ile birleştirildi —\n{src['message']}", body.into, uid)
+        t.run("UPDATE notes SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
+    core.audit(uid, w["username"], "ticket.merge", f"#{tid} → #{body.into}")
+    return _one(body.into, uid)
+
+
+@app.get("/api/tickets/{tid}/history")
+def history(tid: int, uid: int = Depends(user)):
+    """Aynı e-postadan gelen diğer talepler."""
+    t = _one(tid, uid)
+    if not t["email"]:
+        return []
+    return db.query("SELECT id, title, status, created, rating, merged_into FROM tickets WHERE user_id=? AND email=? AND id!=? ORDER BY id DESC LIMIT 20", uid, t["email"], tid)
+
+
 @app.post("/api/tickets/{tid}/close")
 def close(tid: int, w: dict = Depends(who)):
     """Yanıtlanmış ticket'ı kapatır (Açık → Yanıtlandı → Kapatıldı). Yeniden açılabilir."""
@@ -762,7 +794,7 @@ def close(tid: int, w: dict = Depends(who)):
 def reopen(tid: int, w: dict = Depends(who)):
     uid = w["org"]
     _one(tid, uid)
-    db.run("UPDATE tickets SET status='acik', resolved=NULL, rating=NULL WHERE id=?", tid)
+    db.run("UPDATE tickets SET status='acik', resolved=NULL, rating=NULL, merged_into=NULL, overdue_notified=NULL WHERE id=?", tid)
     core.audit(uid, w["username"], "ticket.reopen", f"#{tid}")
     return _one(tid, uid)
 
@@ -942,7 +974,7 @@ def stats(uid: int = Depends(user)):
     recent = Counter(t["topic"] for t in open_ if t["topic"] and t["created"] > now - 86400)
     return {
         "open": len(open_),
-        "resolved": len(rows) - len(open_),
+        "resolved": sum(t["status"] != "acik" and not t["merged_into"] for t in rows),
         "overdue": sum(t["due"] < now for t in open_),
         "needs_human": sum(t["needs_human"] for t in open_),
         "urgency": Counter(t["urgency"] for t in open_),
@@ -986,6 +1018,7 @@ def load_seed(w: dict = Depends(admin)):
 
 
 app.router.add_event_handler("startup", inbox.start)
+app.router.add_event_handler("startup", sla.start)
 app.include_router(customer.router)
 app.include_router(publicapi.v1)
 publicapi.register(app, admin)
