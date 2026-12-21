@@ -11,7 +11,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, main, rag, shield, sso, twofa, webhooks
+from backend import ai, core, customer, db, evalset, mail, inbox, main, rag, shield, sso, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -26,7 +26,7 @@ def client(name):
 def clean(monkeypatch):
     shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks", "sso_states", "sso_links"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks", "sso_states", "sso_links", "inbox"):
         db.run(f"DELETE FROM {t}")
     if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
         for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"):
@@ -1714,7 +1714,7 @@ def test_resolve_can_email_the_customer(monkeypatch):
     assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "Merhaba", "email": True}).status_code == 409  # SMTP kapalı
     sent = mailbox(monkeypatch)
     assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "İadeniz başlatıldı.", "email": True}).status_code == 200
-    assert sent == [("ayse@example.com", "ali: talebiniz hakkında", "İadeniz başlatıldı.")]
+    assert sent == [("ayse@example.com", f"ali: talebiniz hakkında [#{t['id']}]", "İadeniz başlatıldı.")]
     assert any("e-posta ile" in a["detail"] for a in c.get("/api/audit").json())
 
 
@@ -2140,3 +2140,133 @@ def test_sso_session_counts_as_strong_but_password_session_does_not(monkeypatch)
     via = TestClient(main.app)
     callback(st, st["go"](via.get("/api/sso/start", follow_redirects=False).headers["location"]), via)
     assert via.get("/api/tickets").status_code == 200  # kimlik sağlayıcının doğrulamasıyla açılan oturum geçer
+
+
+# ---------- e-postadan ticket (IMAP) ----------
+def mail_raw(sender="ayse@example.com", subject="Kargom gelmedi", body="Siparişim 5 gündür yolda.", msgid="<m1@x>", **headers):
+    from email.message import EmailMessage
+    m = EmailMessage()
+    m["From"], m["To"], m["Subject"], m["Message-ID"] = sender, "destek@firma.com", subject, msgid
+    for k, v in headers.items():
+        m[k.replace("_", "-")] = v
+    m.set_content(body)
+    return m.as_bytes()
+
+
+def test_inbox_email_becomes_analyzed_ticket(monkeypatch):
+    c = client("ali")
+    uid = inbox.org_id()
+    fake(monkeypatch, title="Kargo gecikti", category="kargo", urgency="yuksek")
+    tid = inbox.handle(mail_raw(), uid)
+    t = c.get("/api/tickets").json()[0]
+    assert t["id"] == tid and t["title"] == "Kargo gecikti" and t["email"] == "ayse@example.com" and "Kargom gelmedi" in t["message"] and "5 gündür" in t["message"]
+    assert any(a["action"] == "inbox.ticket" for a in c.get("/api/audit").json())
+    assert inbox.handle(mail_raw(), uid) is None  # aynı Message-ID ikinci kez ticket açmaz
+    assert len(c.get("/api/tickets").json()) == 1
+
+
+@pytest.mark.parametrize("extra", [{"Auto_Submitted": "auto-replied"}, {"Precedence": "bulk"}, {"List_Id": "<haber.x>"}, {"X_Auto_Response_Suppress": "All"}])
+def test_inbox_ignores_automatic_mail(monkeypatch, extra):
+    c = client("ali")
+    fake(monkeypatch)
+    assert inbox.handle(mail_raw(**extra), inbox.org_id()) is None and c.get("/api/tickets").json() == []
+
+
+@pytest.mark.parametrize("sender", ["mailer-daemon@x.com", "noreply@x.com", "destek@firma.com", "bozuk adres", ""])
+def test_inbox_ignores_robots_and_own_address(monkeypatch, sender):
+    monkeypatch.setenv("SMTP_FROM", "destek@firma.com")
+    c = client("ali")
+    fake(monkeypatch)
+    assert inbox.handle(mail_raw(sender=sender), inbox.org_id()) is None and c.get("/api/tickets").json() == []
+
+
+def test_inbox_reply_with_ticket_tag_reopens_the_ticket(monkeypatch):
+    c = client("ali")
+    uid = inbox.org_id()
+    fake(monkeypatch)
+    tid = inbox.handle(mail_raw(), uid)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "Kargoyu takibe aldık."})
+    assert inbox.handle(mail_raw(subject=f"Re: ali: talebiniz hakkında [#{tid}]", body="Teşekkürler ama hâlâ gelmedi.\n> eski alıntı", msgid="<m2@x>"), uid) == tid
+    t = c.get("/api/tickets").json()[0]
+    assert t["status"] == "acik" and "hâlâ gelmedi" in t["message"] and "eski alıntı" not in t["message"] and len(c.get("/api/tickets").json()) == 1
+    stranger = inbox.handle(mail_raw(sender="baska@example.com", subject=f"[#{tid}] merhaba", msgid="<m3@x>"), uid)
+    assert stranger != tid  # etiketi bilen başkası başka birinin ticket'ına yazamaz: yeni ticket açılır
+
+
+def test_inbox_html_only_mail_is_stripped(monkeypatch):
+    from email.message import EmailMessage
+    c = client("ali")
+    fake(monkeypatch)
+    m = EmailMessage()
+    m["From"], m["Subject"], m["Message-ID"] = "ayse@example.com", "Merhaba", "<h1@x>"
+    m.set_content("<html><style>p{}</style><body><p>Ürün <b>bozuk</b> geldi</p><script>alert(1)</script></body></html>", subtype="html")
+    inbox.handle(m.as_bytes(), inbox.org_id())
+    msg = c.get("/api/tickets").json()[0]["message"]
+    assert "bozuk" in msg and "<" not in msg and "alert" not in msg
+
+
+def test_inbox_needs_a_single_business_or_inbox_org(monkeypatch):
+    client("ali")
+    client("veli")
+    assert inbox.org_id() is None
+    monkeypatch.setenv("INBOX_ORG", "VELI")
+    assert inbox.org_id() == db.query("SELECT id FROM users WHERE username='veli'")[0]["id"]
+
+
+class FakeImap:
+    """Asgari IMAP sunucusu: LOGIN, SELECT, SEARCH UNSEEN, FETCH, STORE, LOGOUT."""
+    def __init__(self, messages):
+        import socketserver
+        import threading
+        outer = self
+        self.messages, self.seen, self.log = messages, set(), []
+
+        class H(socketserver.StreamRequestHandler):
+            def handle(self):
+                w = lambda b: self.wfile.write(b if isinstance(b, bytes) else b.encode())  # noqa: E731
+                w("* OK ready\r\n")
+                while line := self.rfile.readline():
+                    tag, cmd, *rest = line.decode().rstrip("\r\n").split(" ", 2)
+                    cmd, arg = cmd.upper(), (rest[0] if rest else "")
+                    outer.log.append(cmd)
+                    if cmd == "CAPABILITY":
+                        w(f"* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n")
+                    elif cmd == "LOGIN":
+                        ok = arg.split()[0].strip('"') == "kullanici" and arg.split()[1].strip('"') == "sifre"
+                        w(f"{tag} OK LOGIN done\r\n" if ok else f"{tag} NO bad login\r\n")
+                    elif cmd == "SELECT":
+                        w(f"* {len(outer.messages)} EXISTS\r\n{tag} OK [READ-WRITE] done\r\n")
+                    elif cmd == "SEARCH":
+                        ids = " ".join(str(i + 1) for i in range(len(outer.messages)) if i + 1 not in outer.seen)
+                        w(f"* SEARCH {ids}\r\n{tag} OK done\r\n")
+                    elif cmd == "FETCH":
+                        raw = outer.messages[int(arg.split()[0]) - 1]
+                        w(b"* " + arg.split()[0].encode() + b" FETCH (BODY[] {" + str(len(raw)).encode() + b"}\r\n" + raw + b")\r\n" + f"{tag} OK done\r\n".encode())
+                    elif cmd == "STORE":
+                        outer.seen.add(int(arg.split()[0]))
+                        w(f"{tag} OK done\r\n")
+                    elif cmd == "LOGOUT":
+                        w(f"* BYE\r\n{tag} OK done\r\n")
+                        return
+                    else:
+                        w(f"{tag} OK done\r\n")
+        self.srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+def test_inbox_polls_a_real_imap_conversation(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch, title="IMAP ticket")
+    srv = FakeImap([mail_raw(msgid="<a@x>"), mail_raw(msgid="<b@x>", sender="veli@example.com", subject="İkinci"), mail_raw(msgid="<c@x>", Auto_Submitted="auto-generated")])
+    for k, v in dict(IMAP_HOST="127.0.0.1", IMAP_PORT=str(srv.port), IMAP_SSL="0", IMAP_USER="kullanici", IMAP_PASS="sifre").items():
+        monkeypatch.setenv(k, v)
+    assert inbox.enabled()
+    assert inbox.poll_once() == 2 and len(c.get("/api/tickets").json()) == 2
+    assert srv.seen == {1, 2, 3}  # otomatik yanıt da okundu işaretlenir, ticket olmaz
+    assert inbox.poll_once() == 0  # okunmuşlar bir daha alınmaz
+    monkeypatch.setenv("IMAP_PASS", "yanlis")
+    with pytest.raises(inbox.imaplib.IMAP4.error):
+        inbox.poll_once()
+    srv.srv.shutdown()

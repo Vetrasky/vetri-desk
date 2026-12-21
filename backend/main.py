@@ -24,7 +24,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, mail, publicapi, rag, seed, shield, sso, twofa, webhooks  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, inbox, mail, publicapi, rag, seed, shield, sso, twofa, webhooks  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -740,7 +740,7 @@ def resolve(tid: int, body: Resolve, tasks: BackgroundTasks, w: dict = Depends(w
         core.say(t["chat_id"], "agent", body.reply)  # müşteri cevabı sohbetinde görür
     if body.email:
         biz = db.query("SELECT username FROM users WHERE id=?", uid)[0]["username"]
-        tasks.add_task(mail.send, t["email"], f"{biz}: talebiniz hakkında", body.reply)
+        tasks.add_task(mail.send, t["email"], f"{biz}: talebiniz hakkında [#{tid}]", body.reply)
     core.audit(uid, w["username"], "ticket.resolve", f"#{tid}" + (" (e-posta ile)" if body.email else ""))
     webhooks.emit(uid, "ticket.resolved", tid)
     return _one(tid, uid)
@@ -985,6 +985,7 @@ def load_seed(w: dict = Depends(admin)):
     return {"ok": True}
 
 
+app.router.add_event_handler("startup", inbox.start)
 app.include_router(customer.router)
 app.include_router(publicapi.v1)
 publicapi.register(app, admin)
