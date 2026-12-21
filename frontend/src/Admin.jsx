@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, CAT, URG } from './App'
 
 const LBL = {
-  login: 'Giriş yaptı', 'ticket.resolve': 'Ticket çözdü', 'ticket.reopen': 'Ticket yeniden açtı', 'ticket.delete': 'Ticket sildi',
+  login: 'Giriş yaptı', 'ticket.resolve': 'Ticket yanıtladı', 'ticket.close': 'Ticket kapattı', 'ticket.reopen': 'Ticket yeniden açtı', 'ticket.delete': 'Ticket sildi',
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',

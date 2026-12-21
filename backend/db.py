@@ -74,7 +74,7 @@ COLUMNS = (
     ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
-    ("tickets", "assignee", "INTEGER"), ("tickets", "rating", "INTEGER"),
+    ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "rating", "INTEGER"),
     ("tickets", "customer", "TEXT NOT NULL DEFAULT ''"), ("tickets", "email", "TEXT NOT NULL DEFAULT ''"),
 )
 

@@ -332,7 +332,7 @@ def me(w: dict = Depends(who)):
     db.run("UPDATE users SET apikey=? WHERE id=? AND apikey IS NULL", secrets.token_urlsafe(24), org)
     biz = db.query("SELECT username, portal, apikey FROM users WHERE id=?", org)[0]
     return {"id": w["id"], "username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
-            "totp": bool(db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]),
+            "totp": bool(db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]), "mail": mail.enabled(),
             "email": db.query("SELECT email FROM users WHERE id=?", w["id"])[0]["email"] or "",
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
 
@@ -497,7 +497,7 @@ def customer_delete(email: str, w: dict = Depends(admin)):
 
 # ---------- ticket'lar ----------
 def _public(t):
-    return {**t, "sources": json.loads(t["sources"]), "needs_human": bool(t["needs_human"]),
+    return {**t, "sources": json.loads(t["sources"]), "missing": json.loads(t["missing"]), "needs_human": bool(t["needs_human"]),
             "action": json.loads(t["action"]) if t["action"] else None}
 
 
@@ -582,16 +582,33 @@ def add_note(tid: int, body: NoteIn, w: dict = Depends(who)):
 
 class Resolve(BaseModel):
     reply: str = Field(min_length=1, max_length=8000)
+    email: bool = False  # cevap müşterinin e-postasına da gitsin
 
 
 @app.post("/api/tickets/{tid}/resolve")
-def resolve(tid: int, body: Resolve, w: dict = Depends(who)):
+def resolve(tid: int, body: Resolve, tasks: BackgroundTasks, w: dict = Depends(who)):
     uid = w["org"]
     t = _one(tid, uid)
+    if body.email and not (t["email"] and mail.enabled()):
+        raise HTTPException(409, "E-posta gönderilemiyor: ticket'ta müşteri e-postası yok ya da sunucuda SMTP ayarlı değil.")
     db.run("UPDATE tickets SET status='cozuldu', reply=?, resolved=? WHERE id=?", body.reply, time.time(), tid)
     if _own_chat(t, uid):
         core.say(t["chat_id"], "agent", body.reply)  # müşteri cevabı sohbetinde görür
-    core.audit(uid, w["username"], "ticket.resolve", f"#{tid}")
+    if body.email:
+        biz = db.query("SELECT username FROM users WHERE id=?", uid)[0]["username"]
+        tasks.add_task(mail.send, t["email"], f"{biz}: talebiniz hakkında", body.reply)
+    core.audit(uid, w["username"], "ticket.resolve", f"#{tid}" + (" (e-posta ile)" if body.email else ""))
+    return _one(tid, uid)
+
+
+@app.post("/api/tickets/{tid}/close")
+def close(tid: int, w: dict = Depends(who)):
+    """Yanıtlanmış ticket'ı kapatır (Açık → Yanıtlandı → Kapatıldı). Yeniden açılabilir."""
+    uid = w["org"]
+    _one(tid, uid)
+    if not db.run("UPDATE tickets SET status='kapali' WHERE id=? AND status='cozuldu'", tid):
+        raise HTTPException(409, "Yalnızca yanıtlanmış ticket kapatılabilir.")
+    core.audit(uid, w["username"], "ticket.close", f"#{tid}")
     return _one(tid, uid)
 
 

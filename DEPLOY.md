@@ -25,6 +25,11 @@ Sınırları: adres her başlatışta değişir, bilgisayar kapanınca site kapa
 - **Denetim kaydı:** kim ne zaman ne yaptı (giriş, çözme, para işlemi, silme, dışa aktarma). Yönetim → Denetim kaydı.
 - **KVKK:** Yönetim → Müşteri verisi: e-posta ile müşterinin tüm verisini indir veya kalıcı sil.
 
+## Ayarlar ve e-posta ile cevap
+- **SLA ve otomatik atama** (Yönetim sekmesi): aciliyete göre cevap süresi (saat) ve kategoriye göre otomatik atama (ör. iade → Ayşe); yönlendirmesi olmayanlar isteğe bağlı en az açık işi olan temsilciye verilir. Süreyi değiştirince açık ticket'ların bitiş zamanı da yeniden hesaplanır. Müşteri sohbetinden gelen ticket, yapay zekâ analizi bitince atanır; analiz başarısız olursa atamasız kalır.
+- **Durumlar:** Açık → Yanıtlandı → Kapatıldı (Yeniden aç her ikisinden de açar).
+- **Cevabı e-postayla gönder:** SMTP tanımlıysa, müşteri e-postası bilinen ticket'ta "Müşteriye e-posta ile de gönder" kutusu çıkar. Panelden elle açılan ticket'ta müşteri e-postası olmadığı için çıkmaz.
+
 ## Güvenlik
 **Uygulamanın içinde (`backend/shield.py` ve `main.py`):**
 - IP başına dakikada istek sınırı (`SHIELD_RPM`), 10 dakikada 40 başarısız giriş / kod denemesinden sonra IP'ye 15 dakika yasak, JSON için 1 MB, dosya yükleme için 16 MB gövde sınırı.
@@ -43,7 +48,7 @@ ufw default deny incoming && ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 4
 
 ## Bu sürümün sınırları (büyük kurumsal kullanım için)
 - **Veritabanı:** varsayılan SQLite (tek sunucu, küçük-orta trafik). Daha fazlası için `DATABASE_URL` ile PostgreSQL (aşağıda). Uygulama içi güvenlik duvarının sayaçları süreç başına tutulur: birden çok süreç/sunucu çalıştırırsan IP başına sınır süreç sayısı kadar gevşer (giriş ve mesaj sınırları ise veritabanında, ortaktır).
-- **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). Zorunlu kılma ayarı yok. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. SSO (Google/Microsoft) yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "şifremi unuttum" e-postası yok.
+- **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). Zorunlu kılma ayarı yok. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. SSO (Google/Microsoft) yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "Şifremi unuttum" için hesaba e-posta eklenir (Hesabım) ve sunucuda hem `SMTP_*` hem `PUBLIC_URL` tanımlı olmalı; link 30 dakika geçerli, tek kullanımlıdır, 2FA açıksa kod da sorulur, sıfırlanınca tüm oturumlar kapanır. `PUBLIC_URL` zorunludur çünkü link adresi sahte Host başlığından üretilmez. SMTP kapalıysa yönetici şifreyi Yönetim > Ekip'ten sıfırlar (işletme sahibinin kendi şifresi için SMTP gerekir).
 - **Müşteri girişi:** SMTP tanımlıysa e-postaya gelen 6 haneli kodla giriş açılır (`SMTP_*` değişkenleri, `.env.example`). `OTP_ONLY=1` ile sipariş no + e-posta girişi tamamen kapatılır; kapatmazsan sipariş numarası tahmin edilebilen mağazalarda zayıf kalır. Gerçek bir SMTP sunucusuyla henüz denenmedi, yalnızca sahte sunucuyla.
 - Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
 

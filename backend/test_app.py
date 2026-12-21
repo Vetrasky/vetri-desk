@@ -25,7 +25,7 @@ def client(name):
 def clean(monkeypatch):
     shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets"):
         db.run(f"DELETE FROM {t}")
     if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
         for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps"):
@@ -1700,3 +1700,48 @@ def test_customer_chat_ticket_is_routed_after_analysis(monkeypatch):
     bot(monkeypatch, kind="escalate", reply="İletildi.", sources=())
     say(tk, "iade istiyorum")
     assert c.get("/api/tickets").json()[0]["assignee"] == mid
+
+
+# ---------- spesifikasyon: e-postayla cevap, eksik bilgi, Yanıtlandı → Kapatıldı ----------
+def test_resolve_can_email_the_customer(monkeypatch):
+    c, tk = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="İletildi.", sources=())
+    say(tk, "iade istiyorum", cust=cust_login(tk).json()["token"])
+    t = c.get("/api/tickets").json()[0]
+    assert t["email"] == "ayse@example.com"
+    assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "Merhaba", "email": True}).status_code == 409  # SMTP kapalı
+    sent = mailbox(monkeypatch)
+    assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "İadeniz başlatıldı.", "email": True}).status_code == 200
+    assert sent == [("ayse@example.com", "ali: talebiniz hakkında", "İadeniz başlatıldı.")]
+    assert any("e-posta ile" in a["detail"] for a in c.get("/api/audit").json())
+
+
+def test_email_reply_needs_a_customer_address(monkeypatch):
+    c = client("ali")
+    sent = mailbox(monkeypatch)
+    fake(monkeypatch)
+    t = new(c)  # panelden elle açıldı: müşteri e-postası yok
+    assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x", "email": True}).status_code == 409
+    assert c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x"}).status_code == 200 and sent == []
+
+
+def test_missing_info_is_stored(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch, missing=["Sipariş numarası", " ", "Ürün fotoğrafı"])
+    assert new(c)["missing"] == ["Sipariş numarası", "Ürün fotoğrafı"]
+    fake(monkeypatch)
+    assert new(c)["missing"] == []
+
+
+def test_answered_ticket_can_be_closed_and_reopened(monkeypatch):
+    c = client("ali")
+    agent = team(c)
+    fake(monkeypatch)
+    t = new(c)
+    assert c.post(f"/api/tickets/{t['id']}/close").status_code == 409  # henüz yanıtlanmadı
+    c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x"})
+    assert agent.post(f"/api/tickets/{t['id']}/close").json()["status"] == "kapali"
+    assert c.post(f"/api/tickets/{t['id']}/close").status_code == 409
+    assert c.get("/api/stats").json()["resolved"] == 1
+    assert c.post(f"/api/tickets/{t['id']}/reopen").json()["status"] == "acik"

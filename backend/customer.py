@@ -183,7 +183,7 @@ def _open_ticket(chat):
 def _rateable(chat):
     """Çözülmüş ve henüz puanlanmamış ticket'ı olan sohbet puan isteyebilir."""
     return bool(chat["ticket_id"]) and bool(db.query(
-        "SELECT 1 FROM tickets WHERE id=? AND user_id=? AND chat_id=? AND status='cozuldu' AND rating IS NULL",
+        "SELECT 1 FROM tickets WHERE id=? AND user_id=? AND chat_id=? AND status IN ('cozuldu','kapali') AND rating IS NULL",
         chat["ticket_id"], chat["user_id"], chat["id"]))
 
 

@@ -64,6 +64,7 @@ class Analysis(BaseModel):
     draft: str
     confidence: int = Field(ge=0, le=100)
     sources: list[int] = []
+    missing: list[str] = []
     action: Any = None  # güvenilmez; main.py doğrular
 
 
@@ -75,6 +76,7 @@ urgency: kritik (para kaybı, güvenlik, hizmet tamamen durmuş) | yuksek | orta
 sentiment: ofkeli | uzgun | notr | memnun
 topic: sorunun 2-4 kelimelik adı. AÇIK KONULAR listesinde aynı sorun varsa oradaki adı birebir kullan.
 draft: müşteriye gönderilecek, müşterinin dilinde, nazik cevap taslağı. Yalnızca KURALLAR'daki bilgiye dayan; kural yoksa söz verme, konunun inceleneceğini yaz.
+missing: cevap verebilmek için müşteriden hâlâ gereken bilgiler (ör. "Sipariş numarası", "Ürün fotoğrafı"), kısa ifadeler; gerek yoksa []. Eksik bilgi varsa taslakta nazikçe iste.
 confidence: 0-100, taslağın kurallarla ne kadar desteklendiği
 sources: taslakta kullandığın KURALLAR parçalarının numaraları, yoksa []
 action: yalnızca SİPARİŞLER listesindeki bir sipariş için KURALLAR açıkça iade veya hediye çeki gerektiriyorsa {"type": "iade" | "hediye_ceki", "order": sipariş no, "amount": TL tam sayı}, aksi halde null. Taslakta işlemi yapılmış gibi yazma.

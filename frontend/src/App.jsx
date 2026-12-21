@@ -90,7 +90,7 @@ export function Bot({ size = 64 }) {
 }
 
 function sla(t, now) {
-  if (t.status !== 'acik') return ['Çözüldü', 'done']
+  if (t.status !== 'acik') return [t.status === 'kapali' ? 'Kapatıldı' : 'Yanıtlandı', 'done']
   const s = t.due - now / 1000, a = Math.abs(s)
   const txt = a >= 3600 ? `${Math.floor(a / 3600)} sa ${Math.floor(a % 3600 / 60)} dk` : `${Math.floor(a / 60)} dk`
   return s < 0 ? [`${txt} gecikti`, 'late'] : [`${txt} kaldı`, '']
@@ -148,6 +148,7 @@ function Composer({ onCreated, onError }) {
 
 function Detail({ t, now, reload, onError, admin, me }) {
   const [reply, setReply] = useState(t.reply || t.draft)
+  const [byMail, setByMail] = useState(false)
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
   const [time, cls] = sla(t, now)
   return (
@@ -160,6 +161,7 @@ function Detail({ t, now, reload, onError, admin, me }) {
       </div>
       <h2>#{t.id} {t.title}</h2>
       <p className="muted">{t.summary}</p>
+      {t.status === 'acik' && t.missing.length > 0 && <p className="warn">Eksik bilgi: {t.missing.join(', ')}</p>}
       {t.rating && <p className="muted">Müşteri puanı: <b>{'★'.repeat(t.rating)}{'☆'.repeat(5 - t.rating)}</b></p>}
       <Assign t={t} me={me} reload={reload} onError={onError} />
       {t.chat_id && <Customer t={t} />}
@@ -172,8 +174,10 @@ function Detail({ t, now, reload, onError, admin, me }) {
       <div className="conf"><span>Güven %{t.confidence}</span><i><u style={{ width: t.confidence + '%' }} /></i></div>
       <div className="row">
         {t.status === 'acik'
-          ? <button className="primary" disabled={!reply.trim()} onClick={() => act('/resolve', { json: { reply } })}>Onayla ve çöz</button>
+          ? <button className="primary" disabled={!reply.trim()} onClick={() => act('/resolve', { json: { reply, email: byMail } })}>Onayla ve çöz</button>
           : <button onClick={() => act('/reopen', { method: 'POST' })}>Yeniden aç</button>}
+        {t.status === 'cozuldu' && <button onClick={() => act('/close', { method: 'POST' })}>Kapat</button>}
+        {t.status === 'acik' && t.email && me.mail && <label className="row"><input type="checkbox" checked={byMail} onChange={e => setByMail(e.target.checked)} /> Müşteriye e-posta ile de gönder</label>}
         <button onClick={() => navigator.clipboard.writeText(reply)}>Kopyala</button>
         {admin && <button className="danger" onClick={() => confirm('Ticket silinsin mi?') && act('', { method: 'DELETE' })}>Sil</button>}
       </div>
