@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
@@ -23,7 +23,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, rag, seed, shield, twofa  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, mail, rag, seed, shield, twofa  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -59,7 +59,7 @@ def health():
 
 @app.get("/api/config")
 def config():
-    return {"invite": bool(os.getenv("INVITE_CODE")), "public": os.getenv("PUBLIC_URL", "").rstrip("/")}
+    return {"invite": bool(os.getenv("INVITE_CODE")), "public": os.getenv("PUBLIC_URL", "").rstrip("/"), "reset": _reset_on()}
 
 
 # ---------- auth ----------
@@ -183,6 +183,88 @@ def twofa_disable(body: Disable, w: dict = Depends(who)):
     return {"ok": True}
 
 
+def _reset_on():
+    """Sıfırlama linki yalnızca PUBLIC_URL ile üretilir: Host başlığı sahte olursa mail zehirli link taşımasın."""
+    return mail.enabled() and bool(os.getenv("PUBLIC_URL"))
+
+
+EMAIL = r"^[^@\s<>\"']{1,64}@[^@\s<>\"']{1,190}\.[^@\s<>\"']{2,}$"
+
+
+class EmailSet(BaseModel):
+    email: str = Field(pattern=EMAIL, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/email")
+def email_set(body: EmailSet, w: dict = Depends(who)):
+    key = f"pw:{w['id']}"
+    guard.check(key, 10, 900)
+    row = db.query("SELECT pw, salt FROM users WHERE id=?", w["id"])[0]
+    if not hmac.compare_digest(row["pw"], _hash(body.password, row["salt"])):
+        guard.hit(key)
+        raise HTTPException(401, "Şifre hatalı.")
+    db.run("UPDATE users SET email=? WHERE id=?", body.email.strip().lower(), w["id"])
+    core.audit(w["org"], w["username"], "email.set")
+    return {"ok": True}
+
+
+class Forgot(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+
+
+@app.post("/api/forgot")
+def forgot(body: Forgot, request: Request, tasks: BackgroundTasks):
+    """Kayıtlı e-postaya tek kullanımlık sıfırlama linki yollar. Kullanıcı var olsun olmasın aynı cevap döner."""
+    if not _reset_on():
+        raise HTTPException(503, "Şifre sıfırlama bu sunucuda kapalı (SMTP ve PUBLIC_URL gerekir). Yöneticinden iste.")
+    keys = [(f"forgot:{guard.ip(request)}", 10, 3600), (f"forgot:@{body.username.lower()}", 3, 900)]
+    for key, limit, window in keys:
+        guard.check(key, limit, window)
+    for key, _, _ in keys:
+        guard.hit(key)
+    rows = db.query("SELECT id, username, email, COALESCE(org, id) AS org FROM users WHERE username=? COLLATE NOCASE", body.username)
+    if rows and rows[0]["email"]:
+        u, token = rows[0], secrets.token_urlsafe(32)
+        db.run("DELETE FROM resets WHERE user_id=?", u["id"])
+        db.run("INSERT INTO resets VALUES(?,?,?)", core.digest(token), u["id"], time.time() + 1800)
+        link = f"{os.environ['PUBLIC_URL'].rstrip('/')}/#/reset/{token}"
+        core.audit(u["org"], u["username"], "password.forgot", guard.ip(request))
+        tasks.add_task(mail.send, u["email"], "Şifre sıfırlama",
+                       f"Merhaba {u['username']},\n\nŞifreni sıfırlamak için (30 dakika geçerli, tek kullanımlık):\n{link}\n\nBunu sen istemediysen bu e-postayı yok say; şifren değişmez.")
+    return {"ok": True}
+
+
+class Reset(BaseModel):
+    token: str = Field(min_length=10, max_length=100)
+    password: str = Field(min_length=8, max_length=200)
+    code: str = Field("", max_length=20)
+
+
+@app.post("/api/reset")
+def reset(body: Reset, request: Request):
+    key = f"reset:{guard.ip(request)}"
+    guard.check(key, 10, 900)
+    row = (db.query("""SELECT r.user_id, u.* FROM resets r JOIN users u ON u.id=r.user_id
+                       WHERE r.token=? AND r.expires>?""", core.digest(body.token), time.time()) or [None])[0]
+    if not row:
+        guard.hit(key)
+        raise HTTPException(400, "Link geçersiz ya da süresi dolmuş.")
+    if row["totp"]:
+        if not body.code:
+            return JSONResponse({"detail": "Doğrulama kodu gerekli.", "need_code": True}, status_code=401)
+        if not _second_factor(row, body.code):
+            guard.hit(key)
+            raise HTTPException(401, "Doğrulama kodu hatalı.")
+    if not db.run("DELETE FROM resets WHERE token=? AND expires>?", core.digest(body.token), time.time()):
+        raise HTTPException(400, "Link geçersiz ya da süresi dolmuş.")  # aynı link aynı anda iki kez kullanıldı
+    _set_password(row["id"], body.password)
+    db.run("DELETE FROM sessions WHERE user_id=?", row["id"])
+    db.run("DELETE FROM resets WHERE user_id=?", row["id"])
+    core.audit(row["org"] or row["id"], row["username"], "password.reset", guard.ip(request))
+    return {"ok": True}
+
+
 @app.post("/api/register")
 def register(body: Register, request: Request, response: Response):
     guard.check(f"register:{guard.ip(request)}", 20, 3600)
@@ -251,6 +333,7 @@ def me(w: dict = Depends(who)):
     biz = db.query("SELECT username, portal, apikey FROM users WHERE id=?", org)[0]
     return {"id": w["id"], "username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
             "totp": bool(db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]),
+            "email": db.query("SELECT email FROM users WHERE id=?", w["id"])[0]["email"] or "",
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
 
 
@@ -327,6 +410,35 @@ def team_2fa_reset(mid: int, w: dict = Depends(admin)):
     db.run("DELETE FROM sessions WHERE user_id=?", mid)
     core.audit(w["org"], w["username"], "2fa.reset", rows[0]["username"])
     return {"ok": True}
+
+
+# ---------- işletme ayarları: SLA süreleri ve otomatik atama ----------
+class SettingsIn(BaseModel):
+    sla: dict[Literal["kritik", "yuksek", "orta", "dusuk"], int]
+    routes: dict[Literal["odeme", "iade", "kargo", "teknik", "hesap", "sikayet", "diger"], int | None] = {}
+    balance: bool = False
+
+
+@app.get("/api/settings")
+def settings_get(uid: int = Depends(user)):
+    return {**core.settings(uid), "defaults": SLA_HOURS}
+
+
+@app.put("/api/settings")
+def settings_put(body: SettingsIn, w: dict = Depends(admin)):
+    uid = w["org"]
+    if set(body.sla) != set(SLA_HOURS) or any(not 1 <= h <= 720 for h in body.sla.values()):
+        raise HTTPException(422, "Dört aciliyet için de 1-720 saat gir.")
+    routes = {k: v for k, v in body.routes.items() if v is not None}
+    for member in set(routes.values()):
+        if not db.query("SELECT 1 FROM users WHERE id=?1 AND (id=?2 OR org=?2)", member, uid):
+            raise HTTPException(404, "Yönlendirmedeki kişi ekipte yok.")
+    data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance})
+    db.run("INSERT INTO settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data", uid, data)
+    for urgency, hours in body.sla.items():  # açık ticket'ların bitiş zamanı yeni süreye göre yeniden hesaplanır
+        db.run("UPDATE tickets SET due=created+? WHERE user_id=? AND status='acik' AND urgency=?", hours * 3600, uid, urgency)
+    core.audit(uid, w["username"], "settings.update", "SLA " + "/".join(str(body.sla[k]) for k in SLA_HOURS) + f" sa, {len(routes)} yönlendirme, dengeli={'açık' if body.balance else 'kapalı'}")
+    return core.settings(uid)
 
 
 @app.get("/api/audit")
@@ -413,7 +525,8 @@ def create_ticket(body: NewTicket, uid: int = Depends(user)):
     f = core.analyze_ticket(body.message, uid)
     now = time.time()
     tid = core.insert_ticket({**f, "user_id": uid, "message": body.message, "created": now,
-                              "due": now + SLA_HOURS[f["urgency"]] * 3600})
+                              "due": now + core.sla_hours(uid)[f["urgency"]] * 3600})
+    core.route(uid, tid, f["category"])
     return _one(tid, uid)
 
 
@@ -705,7 +818,7 @@ def load_seed(w: dict = Depends(admin)):
     uid = w["org"]
     if db.query("SELECT 1 FROM tickets WHERE user_id=? LIMIT 1", uid):
         raise HTTPException(409, "Örnek veri yalnızca boş hesaba yüklenir.")
-    seed.load(uid, SLA_HOURS)
+    seed.load(uid, core.sla_hours(uid))
     return {"ok": True}
 
 

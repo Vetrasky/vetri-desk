@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import time
 
 os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 
@@ -595,10 +596,10 @@ def test_csv_import_needs_all_columns():
 
 def test_invite_code(monkeypatch):
     anon = TestClient(main.app)
-    assert anon.get("/api/config").json() == {"invite": False, "public": ""}
+    assert anon.get("/api/config").json() == {"invite": False, "public": "", "reset": False}
     monkeypatch.setenv("INVITE_CODE", "gizli")
     monkeypatch.setenv("PUBLIC_URL", "https://destek.firma.com/")
-    assert anon.get("/api/config").json() == {"invite": True, "public": "https://destek.firma.com"}
+    assert anon.get("/api/config").json() == {"invite": True, "public": "https://destek.firma.com", "reset": False}
     body = {"username": "yeni", "password": "secret12"}
     assert anon.post("/api/register", json=body).status_code == 403
     assert anon.post("/api/register", json={**body, "invite": "yanlis"}).status_code == 403
@@ -1347,7 +1348,7 @@ def api_routes():
 
 
 def test_every_api_route_is_either_public_or_needs_a_session():
-    public = {"/api/health", "/api/config", "/api/login", "/api/register", "/api/logout", "/api/v1/orders"}
+    public = {"/api/health", "/api/config", "/api/login", "/api/register", "/api/logout", "/api/v1/orders", "/api/forgot", "/api/reset"}
     for r in api_routes():
         calls = walk(r.dependant)
         assert r.path in public or r.path.startswith("/api/c/") or main.who in calls, r.path
@@ -1540,3 +1541,162 @@ def test_sqlite_to_postgres_copy(tmp_path):
     assert db.run("INSERT INTO orders(user_id,no,customer,product,status,amount) VALUES(7,'VT-2','a','b','c',5)") == 4  # sıra numarası devam eder
     with pytest.raises(SystemExit):
         tool.copy(path)  # dolu hedefe ikinci kopya reddedilir
+
+
+# ---------- şifremi unuttum ----------
+def reset_env(monkeypatch):
+    monkeypatch.setenv("PUBLIC_URL", "https://destek.firma.com/")
+    return mailbox(monkeypatch)
+
+
+def link_token(sent):
+    return re.search(r"/#/reset/([\w-]+)", sent[-1][2]).group(1)
+
+
+def test_forgot_password_full_flow(monkeypatch):
+    sent = reset_env(monkeypatch)
+    c = client("ali")
+    assert c.post("/api/email", json={"email": "Ali@Firma.com", "password": "secret12"}).status_code == 200
+    assert c.get("/api/me").json()["email"] == "ali@firma.com"
+    g = TestClient(main.app)
+    assert g.get("/api/config").json()["reset"] is True
+    assert g.post("/api/forgot", json={"username": "ALI"}).json() == {"ok": True}
+    assert sent[0][0] == "ali@firma.com" and "https://destek.firma.com/#/reset/" in sent[0][2]
+    token = link_token(sent)
+    assert g.post("/api/reset", json={"token": token, "password": "kisa"}).status_code == 422
+    assert g.post("/api/reset", json={"token": token, "password": "yeni-sifre-1"}).status_code == 200
+    assert g.post("/api/reset", json={"token": token, "password": "baska-sifre-1"}).status_code == 400  # tek kullanımlık
+    assert c.get("/api/me").status_code == 401  # eski oturumlar kapandı
+    assert TestClient(main.app).post("/api/login", json={"username": "ali", "password": "secret12"}).status_code == 401
+    assert TestClient(main.app).post("/api/login", json={"username": "ali", "password": "yeni-sifre-1"}).status_code == 200
+
+
+def test_forgot_does_not_reveal_users_and_needs_config(monkeypatch):
+    g = TestClient(main.app)
+    assert g.post("/api/forgot", json={"username": "ali"}).status_code == 503  # SMTP / PUBLIC_URL yok
+    sent = reset_env(monkeypatch)
+    client("ali")  # e-postası kayıtlı değil
+    a = g.post("/api/forgot", json={"username": "ali"})
+    b = g.post("/api/forgot", json={"username": "kimse"})
+    assert (a.status_code, a.json()) == (b.status_code, b.json()) == (200, {"ok": True}) and sent == []
+    monkeypatch.delenv("PUBLIC_URL")
+    assert g.post("/api/forgot", json={"username": "ali"}).status_code == 503  # Host başlığına güvenilmez
+
+
+def test_reset_link_expires_and_new_request_replaces_old(monkeypatch):
+    sent = reset_env(monkeypatch)
+    c = client("ali")
+    c.post("/api/email", json={"email": "ali@firma.com", "password": "secret12"})
+    g = TestClient(main.app)
+    g.post("/api/forgot", json={"username": "ali"})
+    old = link_token(sent)
+    g.post("/api/forgot", json={"username": "ali"})
+    assert g.post("/api/reset", json={"token": old, "password": "yeni-sifre-1"}).status_code == 400
+    db.run("UPDATE resets SET expires=?", time.time() - 1)
+    assert g.post("/api/reset", json={"token": link_token(sent), "password": "yeni-sifre-1"}).status_code == 400
+    assert g.post("/api/reset", json={"token": "x" * 40, "password": "yeni-sifre-1"}).status_code == 400
+
+
+def test_forgot_is_rate_limited(monkeypatch):
+    reset_env(monkeypatch)
+    g = TestClient(main.app)
+    codes = [g.post("/api/forgot", json={"username": "ali"}).status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429]
+
+
+def test_reset_still_asks_for_second_factor(monkeypatch):
+    sent = reset_env(monkeypatch)
+    c = client("ali")
+    c.post("/api/email", json={"email": "ali@firma.com", "password": "secret12"})
+    secret = c.post("/api/2fa/setup").json()["secret"]
+    n = twofa.step()
+    assert c.post("/api/2fa/enable", json={"code": twofa.code(secret, n)}).status_code == 200
+    g = TestClient(main.app)
+    g.post("/api/forgot", json={"username": "ali"})
+    token = link_token(sent)
+    r = g.post("/api/reset", json={"token": token, "password": "yeni-sifre-1"})
+    assert r.status_code == 401 and r.json()["need_code"] is True
+    assert g.post("/api/reset", json={"token": token, "password": "yeni-sifre-1", "code": "000000"}).status_code == 401
+    assert g.post("/api/reset", json={"token": token, "password": "yeni-sifre-1", "code": twofa.code(secret, n + 1)}).status_code == 200
+
+
+def test_email_change_needs_password_and_valid_address():
+    c = client("ali")
+    assert c.post("/api/email", json={"email": "ali@firma.com", "password": "yanlis"}).status_code == 401
+    for bad in ("ali", "ali@", "a b@x.com", "a@x.com\r\nBcc: z@x.com", "<a>@x.com"):
+        assert c.post("/api/email", json={"email": bad, "password": "secret12"}).status_code == 422, bad
+
+
+# ---------- SLA ayarları ve otomatik atama ----------
+SLA = {"kritik": 2, "yuksek": 6, "orta": 12, "dusuk": 48}
+
+
+def test_settings_default_and_agent_cannot_change():
+    c = client("ali")
+    s = c.get("/api/settings").json()
+    assert s["sla"] == main.SLA_HOURS and s["routes"] == {} and s["balance"] is False
+    agent = team(c)
+    assert agent.get("/api/settings").status_code == 200
+    assert agent.put("/api/settings", json={"sla": SLA}).status_code == 403
+
+
+@pytest.mark.parametrize("sla", [{"kritik": 0, "yuksek": 4, "orta": 24, "dusuk": 72}, {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 721},
+                                 {"kritik": 1, "yuksek": 4, "orta": 24}, {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72, "x": 1}])
+def test_settings_validation(sla):
+    assert client("ali").put("/api/settings", json={"sla": sla}).status_code == 422
+
+
+def test_custom_sla_applies_to_new_and_open_tickets(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch, urgency="kritik")
+    t = new(c)
+    assert round((t["due"] - t["created"]) / 3600) == 1
+    assert c.put("/api/settings", json={"sla": SLA}).status_code == 200
+    assert round((c.get("/api/tickets").json()[0]["due"] - t["created"]) / 3600) == 2  # açık ticket yeniden hesaplandı
+    t2 = new(c)
+    assert round((t2["due"] - t2["created"]) / 3600) == 2
+    assert any(a["action"] == "settings.update" for a in c.get("/api/audit").json())
+
+
+def test_category_route_assigns_ticket(monkeypatch):
+    c = client("ali")
+    team(c, "ayse")
+    mid = [m for m in c.get("/api/team").json() if m["username"] == "ayse"][0]["id"]
+    assert c.put("/api/settings", json={"sla": SLA, "routes": {"iade": mid}}).status_code == 200
+    fake(monkeypatch, category="iade")
+    assert new(c)["assignee"] == mid
+    fake(monkeypatch, category="kargo")
+    assert new(c)["assignee"] is None
+
+
+def test_balanced_assignment_picks_least_loaded_agent(monkeypatch):
+    c = client("ali")
+    team(c, "ayse")
+    team(c, "veli")
+    assert c.put("/api/settings", json={"sla": SLA, "balance": True}).status_code == 200
+    fake(monkeypatch)
+    names = [new(c)["assignee_name"] for _ in range(4)]
+    assert sorted(names) == ["ayse", "ayse", "veli", "veli"] and names[0] != names[1]
+
+
+def test_route_rejects_foreign_or_removed_members(monkeypatch):
+    c, other = client("ali"), client("veli")
+    foreign = other.get("/api/me").json()["id"]
+    assert c.put("/api/settings", json={"sla": SLA, "routes": {"iade": foreign}}).status_code == 404
+    team(c, "ayse")
+    mid = [m for m in c.get("/api/team").json() if m["username"] == "ayse"][0]["id"]
+    c.put("/api/settings", json={"sla": SLA, "routes": {"iade": mid}})
+    c.delete(f"/api/team/{mid}")
+    fake(monkeypatch, category="iade")
+    assert new(c)["assignee"] is None
+
+
+def test_customer_chat_ticket_is_routed_after_analysis(monkeypatch):
+    c, tk = seeded()
+    team(c, "ayse")
+    mid = [m for m in c.get("/api/team").json() if m["username"] == "ayse"][0]["id"]
+    c.put("/api/settings", json={"sla": SLA, "routes": {"iade": mid}})
+    fake(monkeypatch, category="iade")
+    bot(monkeypatch, kind="escalate", reply="İletildi.", sources=())
+    say(tk, "iade istiyorum")
+    assert c.get("/api/tickets").json()[0]["assignee"] == mid

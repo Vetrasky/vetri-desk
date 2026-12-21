@@ -261,7 +261,7 @@ def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, 
     message, now = "\n".join(customer_msgs[-8:])[-4000:], time.time()
     tid = core.insert_ticket({
         "user_id": uid, "message": message, "chat_id": chat["id"], "customer": chat["customer"], "email": chat["email"],
-        "created": now, "due": now + core.SLA_HOURS["orta"] * 3600, "title": message[:60], "summary": "",
+        "created": now, "due": now + core.sla_hours(uid)["orta"] * 3600, "title": message[:60], "summary": "",
         "category": "diger", "urgency": "orta", "sentiment": "notr", "topic": "", "draft": "", "confidence": 0,
         "needs_human": 1, "sources": "[]"})
     db.run("UPDATE chats SET ticket_id=? WHERE id=?", tid, chat["id"])

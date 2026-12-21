@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api } from './App'
+import { api, CAT, URG } from './App'
 
 const LBL = {
   login: 'Giriş yaptı', 'ticket.resolve': 'Ticket çözdü', 'ticket.reopen': 'Ticket yeniden açtı', 'ticket.delete': 'Ticket sildi',
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
-  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -51,6 +51,46 @@ function Team({ me, onError }) {
         </select>
         <button className="primary">Ekle</button>
       </form>
+    </section>
+  )
+}
+
+function Settings({ onError }) {
+  const [s, setS] = useState(null)
+  const [team, setTeam] = useState([])
+  const [msg, setMsg] = useState('')
+  useEffect(() => { Promise.all([api('/settings'), api('/team')]).then(([a, b]) => { setS(a); setTeam(b) }).catch(x => onError(x.message)) }, [onError])
+  if (!s) return null
+  const save = async e => {
+    e.preventDefault(); setMsg('')
+    try {
+      const sla = Object.fromEntries(Object.entries(s.sla).map(([k, v]) => [k, Number(v)]))
+      setS(await api('/settings', { method: 'PUT', json: { sla, routes: s.routes, balance: s.balance } })); setMsg('Kaydedildi. Açık ticket\'ların süresi yeni değerlere göre güncellendi.')
+    } catch (x) { onError(x.message) }
+  }
+  return (
+    <section className="card">
+      <h3>SLA ve otomatik atama</h3>
+      <p className="muted">Her aciliyet için cevap süresi (saat). Süre dolunca ticket "SLA aşıldı" sayılır.</p>
+      <form className="acctform" onSubmit={save}>
+        {Object.keys(URG).map(k => (
+          <label className="row between" key={k}>{URG[k]}
+            <input type="number" min="1" max="720" value={s.sla[k]} required onChange={e => setS({ ...s, sla: { ...s.sla, [k]: e.target.value } })} />
+          </label>
+        ))}
+        <p className="muted">Yeni ticket hangi kategoride kime atansın?</p>
+        {Object.keys(CAT).map(k => (
+          <label className="row between" key={k}>{CAT[k]}
+            <select value={s.routes[k] ?? ''} onChange={e => setS({ ...s, routes: { ...s.routes, [k]: e.target.value ? Number(e.target.value) : null } })}>
+              <option value="">Otomatik atama yok</option>
+              {team.map(m => <option key={m.id} value={m.id}>{m.username}</option>)}
+            </select>
+          </label>
+        ))}
+        <label className="row"><input type="checkbox" checked={s.balance} onChange={e => setS({ ...s, balance: e.target.checked })} /> Yönlendirmesi olmayanları en az açık işi olan temsilciye ver</label>
+        <button className="primary">Kaydet</button>
+      </form>
+      {msg && <p className="flash" role="status">{msg}</p>}
     </section>
   )
 }
@@ -111,6 +151,7 @@ export default function Admin({ me, onError }) {
   return (
     <div className="docs">
       <Team me={me} onError={onError} />
+      <Settings onError={onError} />
       <Customer onError={onError} />
       <Audit onError={onError} />
     </div>

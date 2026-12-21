@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import ai, db, rag
 
-SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}
+SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}  # varsayılan; işletme Ayarlar'dan değiştirebilir
 VOUCHER_MAX = 500
 EMAIL = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
@@ -121,6 +121,31 @@ def analyze_ticket(message, uid, email="", from_customer=False):
             "action": valid_action(a.action, orders)}
 
 
+def settings(uid):
+    """İşletme ayarları: SLA süreleri (saat), kategori → temsilci yönlendirmesi, dengeli dağıtım."""
+    rows = db.query("SELECT data FROM settings WHERE user_id=?", uid)
+    saved = json.loads(rows[0]["data"]) if rows else {}
+    return {"sla": {**SLA_HOURS, **saved.get("sla", {})}, "routes": saved.get("routes", {}), "balance": bool(saved.get("balance"))}
+
+
+def sla_hours(uid):
+    return settings(uid)["sla"]
+
+
+def route(uid, tid, category):
+    """Atanmamış ticket'ı kategoriye tanımlı kişiye, yoksa (dengeli açıksa) en az açık işi olan temsilciye verir."""
+    s = settings(uid)
+    target = s["routes"].get(category)
+    if target is not None and not db.query("SELECT 1 FROM users WHERE id=?1 AND (id=?2 OR org=?2)", target, uid):
+        target = None  # kişi ekipten çıkarılmış
+    if target is None and s["balance"]:
+        rows = db.query("""SELECT u.id, (SELECT COUNT(*) FROM tickets t WHERE t.assignee=u.id AND t.status='acik') AS n
+                           FROM users u WHERE u.org=? AND u.role='agent' ORDER BY n, u.id LIMIT 1""", uid)
+        target = rows[0]["id"] if rows else None
+    if target is not None and db.run("UPDATE tickets SET assignee=? WHERE id=? AND assignee IS NULL", target, tid):
+        audit(uid, "sistem", "ticket.auto_assign", f"#{tid}")
+
+
 def insert_ticket(fields):
     cols = ",".join(fields)
     return db.run(f"INSERT INTO tickets({cols}) VALUES({','.join('?' * len(fields))})", *fields.values())
@@ -132,4 +157,5 @@ def analyze_later(tid, message, uid, email=""):
     except HTTPException:
         return  # ticket "insan kontrolü gerekli" olarak kalır
     sets = ",".join(f"{k}=?" for k in f)
-    db.run(f"UPDATE tickets SET {sets}, due=created+? WHERE id=?", *f.values(), SLA_HOURS[f["urgency"]] * 3600, tid)
+    db.run(f"UPDATE tickets SET {sets}, due=created+? WHERE id=?", *f.values(), sla_hours(uid)[f["urgency"]] * 3600, tid)
+    route(uid, tid, f["category"])

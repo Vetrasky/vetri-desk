@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS notes(
 CREATE INDEX IF NOT EXISTS notes_ticket ON notes(ticket_id);
 CREATE TABLE IF NOT EXISTS otps(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, email TEXT NOT NULL, code TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS resets(
+  token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(
+  user_id INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hits(key TEXT NOT NULL, ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS hits_key ON hits(key, ts);
 CREATE INDEX IF NOT EXISTS msgs_chat ON chat_msgs(chat_id);
@@ -67,7 +71,7 @@ COLUMNS = (
     ("users", "portal", "TEXT"), ("users", "apikey", "TEXT"),
     ("users", "totp", "TEXT"), ("users", "totp_new", "TEXT"), ("users", "totp_last", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "recovery", "TEXT NOT NULL DEFAULT '[]'"),
-    ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
+    ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
     ("tickets", "assignee", "INTEGER"), ("tickets", "rating", "INTEGER"),

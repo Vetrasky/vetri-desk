@@ -8,6 +8,12 @@ export default function Account({ me, onError }) {
   const [setup, setSetup] = useState(null)
   const [recovery, setRecovery] = useState(null)
   const [totp, setTotp] = useState(me.totp)
+  const [em, setEm] = useState({ email: me.email, password: '' })
+  const [emMsg, setEmMsg] = useState('')
+  const saveEmail = async e => {
+    e.preventDefault(); setEmMsg('')
+    try { await api('/email', { json: em }); setEm({ ...em, password: '' }); setEmMsg('E-posta kaydedildi.') } catch (x) { onError(x.message) }
+  }
   const startSetup = async () => { try { setSetup(await api('/2fa/setup', { method: 'POST' })) } catch (x) { onError(x.message) } }
   const enable = async e => {
     e.preventDefault()
@@ -39,6 +45,16 @@ export default function Account({ me, onError }) {
           <button className="primary">Şifreyi değiştir</button>
         </form>
         {msg && <p className="flash" role="status">{msg}</p>}
+      </section>
+      <section className="card">
+        <h3>E-posta</h3>
+        <p className="muted">Şifreni unutursan sıfırlama linki bu adrese gelir (sunucuda e-posta ayarlı olmalı).</p>
+        <form className="acctform" onSubmit={saveEmail}>
+          <input type="email" placeholder="E-posta adresin" value={em.email} required onChange={e => setEm({ ...em, email: e.target.value })} />
+          <input type="password" placeholder="Şifren (onay için)" value={em.password} required autoComplete="current-password" onChange={e => setEm({ ...em, password: e.target.value })} />
+          <button className="primary">Kaydet</button>
+        </form>
+        {emMsg && <p className="flash" role="status">{emMsg}</p>}
       </section>
       <section className="card">
         <h3>İki adımlı doğrulama {totp && <b className="chip">Açık</b>}</h3>

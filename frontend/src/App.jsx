@@ -26,31 +26,54 @@ export function useOrigin() {
 }
 
 function Login({ onDone }) {
-  const [mode, setMode] = useState('login')
-  const [f, setF] = useState({ username: '', password: '', invite: '', code: '' })
+  const token = (location.hash.match(/^#\/reset\/([\w-]+)/) || [])[1]
+  const [mode, setMode] = useState(token ? 'reset' : 'login')
+  const [f, setF] = useState({ username: '', password: '', again: '', invite: '', code: '' })
   const [needCode, setNeedCode] = useState(false)
   const [err, setErr] = useState('')
-  const [needInvite, setNeedInvite] = useState(false)
-  useEffect(() => { api('/config').then(c => setNeedInvite(c.invite)).catch(() => {}) }, [])
+  const [info, setInfo] = useState('')
+  const [cfg, setCfg] = useState({})
+  useEffect(() => { api('/config').then(setCfg).catch(() => {}) }, [])
+  const go = m => { setMode(m); setErr(''); setInfo('') }
   const submit = async e => {
     e.preventDefault()
-    try { await api('/' + mode, { json: f }); onDone() } catch (x) {
+    setErr(''); setInfo('')
+    try {
+      if (mode === 'forgot') {
+        await api('/forgot', { json: { username: f.username } })
+        return setInfo('Hesabına kayıtlı bir e-posta varsa sıfırlama linki gönderildi (30 dakika geçerli).')
+      }
+      if (mode === 'reset') {
+        if (f.password !== f.again) return setErr('Yeni şifreler aynı değil.')
+        await api('/reset', { json: { token, password: f.password, code: f.code } })
+        history.replaceState(null, '', location.pathname)
+        setF({ ...f, password: '', again: '', code: '' }); setNeedCode(false); go('login')
+        return setInfo('Şifren değişti. Yeni şifrenle giriş yapabilirsin.')
+      }
+      await api('/' + mode, { json: f }); onDone()
+    } catch (x) {
       if (x.data?.need_code) { setNeedCode(true); setErr('') } else setErr(x.message)
     }
   }
+  const title = { login: 'Giriş yap', register: 'Kayıt ol', forgot: 'Link gönder', reset: 'Şifreyi değiştir' }[mode]
   return (
     <form className="login" onSubmit={submit}>
       <Bot size={96} />
       <h1>V.E.T.R.I. <span>Desk</span></h1>
-      <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />
-      <input placeholder={mode === 'register' ? 'Şifre (en az 8 karakter)' : 'Şifre'} type="password" value={f.password} minLength={mode === 'register' ? 8 : 1} required onChange={e => setF({ ...f, password: e.target.value })} />
-      {needCode && mode === 'login' && <input placeholder="Doğrulama kodu (6 hane) ya da kurtarma kodu" autoComplete="one-time-code" autoFocus value={f.code} required onChange={e => setF({ ...f, code: e.target.value })} />}
-      {needInvite && mode === 'register' && <input placeholder="Davet kodu" value={f.invite} required onChange={e => setF({ ...f, invite: e.target.value })} />}
+      {mode !== 'reset' && <input placeholder="Kullanıcı adı" value={f.username} minLength={3} required onChange={e => setF({ ...f, username: e.target.value })} />}
+      {(mode === 'login' || mode === 'register') && <input placeholder={mode === 'register' ? 'Şifre (en az 8 karakter)' : 'Şifre'} type="password" value={f.password} minLength={mode === 'register' ? 8 : 1} required onChange={e => setF({ ...f, password: e.target.value })} />}
+      {mode === 'reset' && <>
+        <input placeholder="Yeni şifre (en az 8 karakter)" type="password" value={f.password} minLength={8} required autoComplete="new-password" onChange={e => setF({ ...f, password: e.target.value })} />
+        <input placeholder="Yeni şifre tekrar" type="password" value={f.again} minLength={8} required autoComplete="new-password" onChange={e => setF({ ...f, again: e.target.value })} />
+      </>}
+      {needCode && (mode === 'login' || mode === 'reset') && <input placeholder="Doğrulama kodu (6 hane) ya da kurtarma kodu" autoComplete="one-time-code" autoFocus value={f.code} required onChange={e => setF({ ...f, code: e.target.value })} />}
+      {cfg.invite && mode === 'register' && <input placeholder="Davet kodu" value={f.invite} required onChange={e => setF({ ...f, invite: e.target.value })} />}
       {err && <p className="err">{err}</p>}
-      <button className="primary">{mode === 'login' ? 'Giriş yap' : 'Kayıt ol'}</button>
-      <button type="button" className="link" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr('') }}>
-        {mode === 'login' ? 'Hesabın yok mu? Kayıt ol' : 'Hesabın var mı? Giriş yap'}
-      </button>
+      {info && <p className="flash" role="status">{info}</p>}
+      <button className="primary">{title}</button>
+      {mode === 'login' && cfg.reset && <button type="button" className="link" onClick={() => go('forgot')}>Şifremi unuttum</button>}
+      {mode === 'login' && <button type="button" className="link" onClick={() => go('register')}>Hesabın yok mu? Kayıt ol</button>}
+      {mode !== 'login' && <button type="button" className="link" onClick={() => go('login')}>Giriş ekranına dön</button>}
     </form>
   )
 }

@@ -14,7 +14,7 @@ RPM = int(os.getenv("SHIELD_RPM", "1200"))         # IP başına dakikada API is
 BAN_FAILS, BAN_WINDOW, BAN_SECONDS = 40, 600, 900  # 10 dakikada 40 başarısız giriş denemesi: 15 dakika yasak
 JSON_LIMIT, UPLOAD_LIMIT = 1 << 20, 16 << 20
 UPLOADS = ("/api/docs", "/api/orders/import", "/api/transcribe", "/api/image")
-AUTH = re.compile(r"^/api/(login|register|c/[^/]+/(login|otp|otp/verify))$")
+AUTH = re.compile(r"^/api/(login|register|forgot|reset|c/[^/]+/(login|otp|otp/verify))$")
 
 _reqs, _fails, _bans = defaultdict(deque), defaultdict(deque), {}
 
