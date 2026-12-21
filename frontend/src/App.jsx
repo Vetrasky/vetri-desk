@@ -332,6 +332,7 @@ export default function App() {
   }, [me, reload])
 
   const [alert, clearAlert] = useCriticalAlert(tickets, !!stats)
+  useEffect(() => { if (me?.must_2fa) setTab('account') }, [me])
 
   if (me === undefined) return null
   if (!me) return <Login onDone={check} />
@@ -402,7 +403,7 @@ export default function App() {
       {tab === 'docs' && <Docs onError={setError} />}
       {tab === 'orders' && <Orders onError={setError} me={me} />}
       {tab === 'admin' && <Admin me={me} onError={setError} />}
-      {(tab === 'account' || me.must_2fa) && <Account me={me} onError={setError} onChanged={check} />}
+      {tab === 'account' && <Account me={me} onError={setError} onChanged={check} />}
       <Mascot alert={alert} onAlert={() => { setSel(alert.id); setTab('tickets'); clearAlert() }} />
     </div>
   )

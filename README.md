@@ -21,6 +21,9 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 - Siparişler mağaza sisteminden **API** ile (`/api/v1/orders`) ya da **CSV** ile gelir (Siparişler → Mağaza entegrasyonu).
 - Aynı konuda 24 saatte 3+ açık ticket: toplu sorun alarmı. Kritik ticket gelince ses + maskot uyarısı.
 - **Ekip:** yönetici ve temsilci rolleri, ticket atama, ekibe özel iç not, şifre değiştirme / sıfırlama, iki adımlı doğrulama (TOTP), denetim kaydı, müşteri verisini indirme / silme (KVKK).
+- **Giriş ve ayarlar:** şifremi unuttum e-postası, Google/Microsoft ile kurumsal giriş (OIDC), 2FA zorunluluğu, SLA süreleri ve kategoriye göre otomatik atama.
+- **Kanallar ve entegrasyon:** destek e-postasından ticket (IMAP), cevabı müşteriye e-postayla gönderme, hazır cevaplar, ticket filtreleri, CSV rapor, API anahtarları + `/api/v1/tickets`, imzalı webhook (Slack/Zapier).
+- Ticket durumları: Açık → Yanıtlandı → Kapatıldı.
 - **Müşteri:** e-posta koduyla giriş (SMTP varsa), çözülen talebe 1-5 puan; Dashboard'da memnuniyet ortalaması.
 - Müşteri, sipariş no + e-postasıyla başka cihazdan girince önceki taleplerini "Taleplerim" listesinde görür.
 - Dashboard, haftalık rapor, 100 mesajlık doğruluk testi, sesle / ekran görüntüsüyle ticket, V.E.T.R.I. asistanı.
@@ -30,6 +33,10 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 ## Kod haritası (bu sırayla oku)
 | Dosya | Ne yapar |
 |---|---|
+| `backend/sso.py` | Kurumsal giriş (OIDC, PKCE) |
+| `backend/inbox.py` | IMAP gelen kutusu → ticket |
+| `backend/webhooks.py` | İmzalı, SSRF korumalı giden webhook |
+| `backend/publicapi.py` | API anahtarları, `/api/v1/tickets`, webhook yönetimi |
 | `backend/db.py` | Veritabanı: tablolar, SQLite / PostgreSQL (`DATABASE_URL`) ortak katmanı |
 | `backend/sqlite_to_postgres.py` | Eski SQLite verisini PostgreSQL'e kopyalar |
 | `backend/core.py` | Ticket analizi, sipariş kaydı (panel ve sohbet ortak) |

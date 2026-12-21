@@ -30,6 +30,32 @@ Sınırları: adres her başlatışta değişir, bilgisayar kapanınca site kapa
 - **Durumlar:** Açık → Yanıtlandı → Kapatıldı (Yeniden aç her ikisinden de açar).
 - **Cevabı e-postayla gönder:** SMTP tanımlıysa, müşteri e-postası bilinen ticket'ta "Müşteriye e-posta ile de gönder" kutusu çıkar. Panelden elle açılan ticket'ta müşteri e-postası olmadığı için çıkmaz.
 
+## Kurumsal giriş (Google / Microsoft / Okta / Keycloak) ve 2FA zorunluluğu
+`.env` içine (hepsi gerekli): `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL`; isteğe bağlı `OIDC_NAME` (düğme adı, varsayılan "Kurumsal giriş").
+- Kimlik sağlayıcıda yönlendirme adresi olarak `PUBLIC_URL/api/sso/callback` tanımla. Google: `OIDC_ISSUER=https://accounts.google.com`. Microsoft Entra: `https://login.microsoftonline.com/<kiracı-id>/v2.0` (`common` değil, kiracıya özel olmalı).
+- Hesap **otomatik açılmaz** ve e-postayla eşleşmez: kullanıcı önce şifresiyle girer, Hesabım'dan "Hesabı bağla" der (şifre onayı ister). Sonra giriş ekranında tek tıkla girer. Şifre sıfırlama (unuttum ya da yönetici) bağlantıyı koparır.
+- Kurumsal girişle açılan oturum 2FA'yı kimlik sağlayıcının doğrulamasıyla karşılar; yerel 2FA kodu istenmez. Kimlik sağlayıcıda MFA'yı sen zorunlu kılmalısın.
+- id_token'ın imzası ayrıca doğrulanmaz: token doğrudan kimlik sağlayıcının token uç noktasından TLS ile alınır (OIDC Core 3.1.3.7). Authorization code + PKCE, state ve nonce kullanılır.
+- **2FA zorunluluğu** (Yönetim > SLA ve otomatik atama): açılınca 2FA'sı olmayan ekip üyeleri yalnızca Hesabım'ı görür ve kurulum yapana kadar başka ekran açamaz. Yönetici önce kendi hesabında 2FA'yı açmalıdır (kendini kilitlemesin). API anahtarları ve müşteri ekranları etkilenmez.
+
+## E-postadan ticket (IMAP)
+`.env`: `IMAP_HOST`, `IMAP_USER`, `IMAP_PASS` (isteğe bağlı: `IMAP_PORT` 993, `IMAP_SSL=0` düz IMAP, `IMAP_FOLDER` INBOX, `IMAP_EVERY` saniye, varsayılan 60). E-postalar tek bir işletmeye gider: sunucuda tek işletme varsa o, birden çoksa `INBOX_ORG=<işletme kullanıcı adı>` şart.
+- Her okunmamış e-posta ticket olur (konu + gövde; HTML temizlenir, `>` ile alıntılanan eski yazışma atılır) ve okundu işaretlenir. Aynı Message-ID iki kez işlenmez.
+- Otomatik cevaplar, bültenler, `noreply`/`mailer-daemon` ve kendi adresinden gelenler atlanır (cevap döngüsü olmasın).
+- Panelden "e-posta ile gönder" denen cevapların konusunda `[#123]` etiketi olur. Müşteri buna cevap yazarsa e-posta yeni ticket açmaz, mevcut ticket'a eklenir ve ticket yeniden açılır (gönderen ticket'taki adresle aynı olmalı).
+- Gönderen başlığı sahte olabileceği için bu ticket'larda müşterinin siparişleri analize **katılmaz**; aksiyon (iade/kupon) önerilmez.
+- Okuma işlemi arka plan iş parçacığında çalışır; birden çok süreç çalıştırırsan tekrarı veritabanı önler.
+
+## Hazır cevaplar, filtre, CSV rapor
+Yönetim'de hazır cevaplar tanımlanır, temsilci ticket cevabına tek tıkla ekler. Ticket listesinde durum/aciliyet/kategori/"bana atananlar" filtresi vardır. Dashboard'dan son 30 günün CSV raporu inen dosya Excel için `;` ayraçlı ve UTF-8'dir; müşteri metninden gelen hücreler formül olarak çalışmasın diye `'` ile başlatılır.
+
+## API anahtarları ve webhook
+- **Anahtarlar** (Yönetim): ad + yetki (okuma / yazma). Anahtar yalnızca oluşturulurken görünür, sunucuda hash'i saklanır. Kullanım: `Authorization: Bearer vk_...`
+  - `GET /api/v1/tickets?status=acik&limit=50`, `GET /api/v1/tickets/{id}`, `POST /api/v1/tickets` (`{"message": "...", "email": "isteğe bağlı"}`, 201 döner; yapay zekâ analizi arka planda biter, kısa süre sonra GET ile okunur).
+  - Eski "mağaza" anahtarı (`/api/v1/orders`) çalışmaya devam eder ve yazma yetkilidir. Hatalı anahtar denemeleri IP başına 10 dakikada 30 ile sınırlıdır.
+- **Webhook** (Yönetim): `ticket.created`, `ticket.resolved`, `ticket.closed` olaylarında adresine JSON gider (`text` alanı Slack uyumludur). Başlıklar: `X-Vetri-Event`, `X-Vetri-Timestamp`, `X-Vetri-Signature: sha256=<HMAC-SHA256(gizli anahtar, zaman damgası + "." + gövde)>`. Doğrularken zaman damgasının yeniliğini de kontrol et. 3 deneme (1 ve 5 sn arayla), art arda 20 başarısızlıkta durdurulur ("Dene" düğmesi tekrar açar).
+  - **SSRF koruması:** yalnızca `https` ve genel internet IP'leri; adres her gönderimde çözülür, bağlantı doğrulanan IP'ye kurulur, sertifika alan adına göre doğrulanır, yönlendirme izlenmez. Yerel ağdaki bir sisteme göndermek gerekiyorsa (geliştirme) `WEBHOOK_ALLOW_PRIVATE=1`.
+
 ## Güvenlik
 **Uygulamanın içinde (`backend/shield.py` ve `main.py`):**
 - IP başına dakikada istek sınırı (`SHIELD_RPM`), 10 dakikada 40 başarısız giriş / kod denemesinden sonra IP'ye 15 dakika yasak, JSON için 1 MB, dosya yükleme için 16 MB gövde sınırı.
