@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import csv
 import tempfile
 import time
 
@@ -10,7 +11,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, main, rag, shield, twofa
+from backend import ai, core, customer, db, evalset, mail, main, rag, shield, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -25,10 +26,10 @@ def client(name):
 def clean(monkeypatch):
     shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks"):
         db.run(f"DELETE FROM {t}")
     if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
-        for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps"):
+        for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"):
             db.run(f"ALTER SEQUENCE {t}_id_seq RESTART")
 
 
@@ -1745,3 +1746,242 @@ def test_answered_ticket_can_be_closed_and_reopened(monkeypatch):
     assert c.post(f"/api/tickets/{t['id']}/close").status_code == 409
     assert c.get("/api/stats").json()["resolved"] == 1
     assert c.post(f"/api/tickets/{t['id']}/reopen").json()["status"] == "acik"
+
+
+# ---------- hazır cevaplar ve CSV rapor ----------
+def test_canned_replies_crud_and_roles():
+    c = client("ali")
+    agent = team(c)
+    assert c.post("/api/canned", json={"title": "Selam", "text": "Merhaba, size yardımcı olalım."}).status_code == 200
+    assert agent.post("/api/canned", json={"title": "x", "text": "y"}).status_code == 403
+    items = agent.get("/api/canned").json()
+    assert [(i["title"], i["text"]) for i in items] == [("Selam", "Merhaba, size yardımcı olalım.")]
+    assert client("veli").get("/api/canned").json() == []  # işletmeler birbirinin cevaplarını görmez
+    assert client("zeynep").delete(f"/api/canned/{items[0]['id']}").status_code == 404
+    assert agent.delete(f"/api/canned/{items[0]['id']}").status_code == 403
+    assert c.delete(f"/api/canned/{items[0]['id']}").json() == []
+    assert c.post("/api/canned", json={"title": "", "text": "y"}).status_code == 422
+
+
+def test_canned_limit():
+    c = client("ali")
+    for i in range(50):
+        assert c.post("/api/canned", json={"title": f"t{i}", "text": "y"}).status_code == 200
+    assert c.post("/api/canned", json={"title": "fazla", "text": "y"}).status_code == 409
+
+
+def test_csv_report_neutralizes_formulas_and_scopes_by_org(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch, title="=HYPERLINK(\"http://x\")")
+    t = new(c)
+    c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x"})
+    other = client("veli")
+    fake(monkeypatch, title="Başka işletme")
+    new(other)
+    r = c.get("/api/report.csv")
+    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"] and r.headers["content-type"].startswith("text/csv")
+    text = r.content.decode("utf-8-sig")
+    rows = list(csv.reader(text.splitlines(), delimiter=";"))
+    assert rows[0][0] == "No" and len(rows) == 2
+    assert rows[1][2] == "'=HYPERLINK(\"http://x\")" and rows[1][6] == "yanıtlandı" and "Başka" not in text
+    assert TestClient(main.app).get("/api/report.csv").status_code == 401
+    assert c.get("/api/report.csv", params={"days": 0}).status_code == 200  # uç değerler hata vermez
+
+
+# ---------- API anahtarları ve genel API ----------
+def make_key(c, name="muhasebe", scope="read"):
+    r = c.post("/api/keys", json={"name": name, "scope": scope})
+    assert r.status_code == 200, r.text
+    return r.json()["key"]
+
+
+def bearer(key):
+    return {"Authorization": f"Bearer {key}"}
+
+
+def test_api_keys_are_hashed_shown_once_and_admin_only():
+    c = client("ali")
+    agent = team(c)
+    assert agent.post("/api/keys", json={"name": "x"}).status_code == 403
+    assert agent.get("/api/keys").status_code == 403
+    r = c.post("/api/keys", json={"name": "rapor", "scope": "read"}).json()
+    key = r["key"]
+    assert key.startswith("vk_") and "key" not in r["keys"][0] and r["keys"][0]["prefix"] == key[:8]
+    assert db.query("SELECT digest FROM apikeys")[0]["digest"] != key and key not in str(c.get("/api/keys").json())
+    assert c.post("/api/keys", json={"name": "x", "scope": "admin"}).status_code == 422
+    kid = r["keys"][0]["id"]
+    assert client("veli").delete(f"/api/keys/{kid}").status_code == 404
+    assert TestClient(main.app).get("/api/v1/tickets", headers=bearer(key)).status_code == 200
+    assert c.delete(f"/api/keys/{kid}").json() == []
+    assert TestClient(main.app).get("/api/v1/tickets", headers=bearer(key)).status_code == 401
+
+
+def test_v1_read_and_write_scopes_and_isolation(monkeypatch):
+    c, other = client("ali"), client("veli")
+    fake(monkeypatch, title="Gizli başlık")
+    new(other)
+    ro, rw = make_key(c, "oku", "read"), make_key(c, "yaz", "write")
+    api = TestClient(main.app)
+    assert api.get("/api/v1/tickets", headers=bearer(ro)).json() == []  # başka işletmenin ticket'ı görünmez
+    assert api.post("/api/v1/tickets", headers=bearer(ro), json={"message": "iade istiyorum"}).status_code == 403
+    fake(monkeypatch, title="API'den geldi", category="iade", urgency="yuksek")
+    r = api.post("/api/v1/tickets", headers=bearer(rw), json={"message": "iade istiyorum", "email": "Ayse@Example.com"})
+    assert r.status_code == 201
+    got = api.get(f"/api/v1/tickets/{r.json()['id']}", headers=bearer(ro)).json()
+    assert got["title"] == "API'den geldi" and got["category"] == "iade" and got["email"] == "ayse@example.com" and got["status"] == "acik"
+    assert "draft" not in got and "user_id" not in got
+    assert api.get("/api/v1/tickets", params={"status": "kapali"}, headers=bearer(ro)).json() == []
+    assert api.get("/api/v1/tickets", params={"status": "x"}, headers=bearer(ro)).status_code == 422
+    assert api.get(f"/api/v1/tickets/{other.get('/api/tickets').json()[0]['id']}", headers=bearer(ro)).status_code == 404
+    assert api.post("/api/v1/tickets", headers=bearer(rw), json={"message": "ab"}).status_code == 422
+    assert api.post("/api/v1/tickets", headers=bearer(rw), json={"message": "merhaba dünya", "email": "kötü"}).status_code == 422
+
+
+def test_v1_legacy_store_key_still_works_and_bad_keys_are_throttled():
+    c = client("ali")
+    legacy = c.get("/api/me").json()["apikey"]
+    api = TestClient(main.app)
+    assert api.get("/api/v1/tickets", headers=bearer(legacy)).status_code == 200
+    codes = [api.get("/api/v1/tickets", headers=bearer("yanlis")).status_code for _ in range(31)]
+    assert codes[:30] == [401] * 30 and codes[30] == 429
+    assert api.get("/api/v1/tickets", headers=bearer(legacy)).status_code == 429  # aynı IP'den deneme sınırı
+
+
+# ---------- webhook ----------
+class Inline:
+    def submit(self, fn, *a):
+        fn(*a)
+
+
+@pytest.fixture
+def hooks(monkeypatch):
+    monkeypatch.setattr(webhooks, "POOL", Inline())
+    monkeypatch.setattr(webhooks, "DELAYS", (0, 0))
+    sent = []
+    monkeypatch.setattr(webhooks, "_post", lambda hook, body, event, ts: sent.append((hook["url"], json.loads(body), event)) or 200)
+    monkeypatch.setattr(webhooks, "resolve", lambda url: ("93.184.216.34", "hook.example.com", 443, True, "/"))
+    return sent
+
+
+def test_webhook_events_and_management(monkeypatch, hooks):
+    c = client("ali")
+    agent = team(c)
+    assert agent.post("/api/webhooks", json={"url": "https://hook.example.com/x"}).status_code == 403
+    r = c.post("/api/webhooks", json={"url": "https://hook.example.com/x"}).json()
+    assert r["secret"].startswith("whsec_") and "secret" not in r["webhooks"][0]
+    fake(monkeypatch, title="Kargo kayıp", urgency="kritik")
+    t = new(c)
+    c.post(f"/api/tickets/{t['id']}/resolve", json={"reply": "x"})
+    c.post(f"/api/tickets/{t['id']}/close")
+    assert [e for _, _, e in hooks] == ["ticket.created", "ticket.resolved", "ticket.closed"]
+    first = hooks[0][1]
+    assert first["text"] == f"[Yeni ticket] #{t['id']} Kargo kayıp — Kritik" and first["ticket"]["title"] == "Kargo kayıp"
+    assert "message" not in first["ticket"] and "draft" not in first["ticket"]
+    assert client("veli").delete(f"/api/webhooks/{r['webhooks'][0]['id']}").status_code == 404
+    other = client("zeynep")
+    new(other)
+    assert len(hooks) == 3  # başka işletmenin olayı bu webhook'a gitmez
+    assert c.delete(f"/api/webhooks/{r['webhooks'][0]['id']}").json() == []
+
+
+def test_webhook_failure_is_recorded_and_does_not_break_the_ticket(monkeypatch, hooks):
+    c = client("ali")
+    c.post("/api/webhooks", json={"url": "https://hook.example.com/x"})
+    calls = []
+
+    def boom(*a):
+        calls.append(1)
+        raise webhooks.httpx.ConnectError("kapalı")
+    monkeypatch.setattr(webhooks, "_post", boom)
+    fake(monkeypatch)
+    assert new(c)["id"]  # webhook hatası ticket'ı bozmaz
+    hook = c.get("/api/webhooks").json()[0]
+    assert len(calls) == 3 and hook["last_status"] == "ConnectError" and hook["fails"] == 1
+
+
+def test_webhook_stops_after_repeated_failures(monkeypatch, hooks):
+    c = client("ali")
+    c.post("/api/webhooks", json={"url": "https://hook.example.com/x"})
+    db.run("UPDATE webhooks SET fails=20")
+    fake(monkeypatch)
+    new(c)
+    assert hooks == []
+
+
+@pytest.mark.parametrize("url", ["http://hook.example.com/x", "ftp://x.com/a", "https://user:pw@x.com/", "https:///yol", "javascript:alert(1)"])
+def test_webhook_rejects_bad_schemes(url):
+    assert client("ali").post("/api/webhooks", json={"url": url}).status_code == 422
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "10.0.0.5", "192.168.1.1", "169.254.169.254", "[::1]", "0.0.0.0", "172.16.0.1", "[::ffff:127.0.0.1]", "100.64.0.1"])
+def test_webhook_blocks_internal_addresses(host):
+    with pytest.raises(ValueError):
+        webhooks.resolve(f"https://{host}/x")
+    assert client("ali").post("/api/webhooks", json={"url": f"https://{host}/x"}).status_code == 422
+
+
+def test_webhook_delivers_signed_request_to_local_server(monkeypatch):
+    import hashlib
+    import hmac
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    got = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE", "1")
+    monkeypatch.setattr(webhooks, "POOL", Inline())
+    c = client("ali")
+    secret = c.post("/api/webhooks", json={"url": f"http://localhost:{srv.server_port}/in"}).json()["secret"]
+    hid = c.get("/api/webhooks").json()[0]["id"]
+    assert c.post(f"/api/webhooks/{hid}/test").json() == {"status": "204", "ok": True}
+    srv.shutdown()
+    headers, body = got[0]
+    expect = hmac.new(secret.encode(), headers["X-Vetri-Timestamp"].encode() + b"." + body, hashlib.sha256).hexdigest()
+    assert headers["X-Vetri-Signature"] == "sha256=" + expect and headers["X-Vetri-Event"] == "ticket.created"
+    assert headers["Host"] == f"localhost:{srv.server_port}" and json.loads(body)["test"] is True
+
+
+def test_webhook_https_verifies_certificate_against_hostname(monkeypatch, tmp_path):
+    import shutil
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    if not shutil.which("openssl"):
+        pytest.skip("openssl yok")
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE", "1")
+    monkeypatch.setattr(webhooks, "DELAYS", ())
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    c = client("ali")
+    c.post("/api/webhooks", json={"url": f"https://localhost:{srv.server_port}/in"})
+    hid = c.get("/api/webhooks").json()[0]["id"]
+    assert c.post(f"/api/webhooks/{hid}/test").json()["ok"] is True  # IP'ye bağlanılır, sertifika "localhost" adına göre doğrulanır
+    db.run("UPDATE webhooks SET url=?", f"https://127.0.0.1:{srv.server_port}/in")  # ad uyuşmazlığı: sertifika localhost için
+    assert c.post(f"/api/webhooks/{hid}/test").json()["ok"] is False
+    srv.shutdown()

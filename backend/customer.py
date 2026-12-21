@@ -258,12 +258,8 @@ def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, 
 
     if kind != "escalate":
         return _reply(chat, "bot")
-    message, now = "\n".join(customer_msgs[-8:])[-4000:], time.time()
-    tid = core.insert_ticket({
-        "user_id": uid, "message": message, "chat_id": chat["id"], "customer": chat["customer"], "email": chat["email"],
-        "created": now, "due": now + core.sla_hours(uid)["orta"] * 3600, "title": message[:60], "summary": "",
-        "category": "diger", "urgency": "orta", "sentiment": "notr", "topic": "", "draft": "", "confidence": 0,
-        "needs_human": 1, "sources": "[]"})
+    message = "\n".join(customer_msgs[-8:])[-4000:]
+    tid = core.open_ticket(uid, message, chat["email"], chat["id"], chat["customer"])
     db.run("UPDATE chats SET ticket_id=? WHERE id=?", tid, chat["id"])
     tasks.add_task(core.analyze_later, tid, message, uid, chat["email"])
     return _reply(chat, "human")

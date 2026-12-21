@@ -149,6 +149,8 @@ function Composer({ onCreated, onError }) {
 function Detail({ t, now, reload, onError, admin, me }) {
   const [reply, setReply] = useState(t.reply || t.draft)
   const [byMail, setByMail] = useState(false)
+  const [canned, setCanned] = useState([])
+  useEffect(() => { t.status === 'acik' && api('/canned').then(setCanned).catch(() => {}) }, [t.status])
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
   const [time, cls] = sla(t, now)
   return (
@@ -170,6 +172,11 @@ function Detail({ t, now, reload, onError, admin, me }) {
       {t.chat_id && <Transcript t={t} />}
       <h3>{t.status === 'acik' ? 'Cevap taslağı' : 'Gönderilen cevap'}</h3>
       {t.needs_human && t.status === 'acik' && <p className="warn">İnsan kontrolü gerekli: kurallarda yeterli dayanak yok veya güven düşük.</p>}
+      {t.status === 'acik' && canned.length > 0 && (
+        <select aria-label="Hazır cevap" value="" onChange={e => { const c = canned.find(x => x.id === Number(e.target.value)); c && setReply(r => r.trim() ? r + '\n\n' + c.text : c.text) }}>
+          <option value="">Hazır cevap ekle…</option>{canned.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
+        </select>
+      )}
       <textarea value={reply} onChange={e => setReply(e.target.value)} readOnly={t.status !== 'acik'} rows={7} />
       <div className="conf"><span>Güven %{t.confidence}</span><i><u style={{ width: t.confidence + '%' }} /></i></div>
       <div className="row">
@@ -226,7 +233,7 @@ function Dashboard({ stats, onError }) {
         <Bars title="Müşteri duygusu" data={stats.sentiment} labels={SEN} />
       </div>
       <div className="card">
-        <div className="row between"><h3>Haftalık rapor</h3><button onClick={make} disabled={busy}>{busy ? 'Yazılıyor…' : 'Rapor üret'}</button></div>
+        <div className="row between"><h3>Haftalık rapor</h3><span className="row"><a className="btn" href="/api/report.csv?days=30" download>CSV indir (30 gün)</a><button onClick={make} disabled={busy}>{busy ? 'Yazılıyor…' : 'Rapor üret'}</button></span></div>
         {report && <pre>{report}</pre>}
       </div>
       <Accuracy />
@@ -298,6 +305,7 @@ export default function App() {
   const [stats, setStats] = useState(null)
   const [sel, setSel] = useState(null)
   const [search, setSearch] = useState('')
+  const [flt, setFlt] = useState({ status: '', urgency: '', category: '', mine: false })
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now())
   const [copied, setCopied] = useState(false)
@@ -325,7 +333,9 @@ export default function App() {
 
   const admin = me.role === 'admin'
   const s = search.toLocaleLowerCase('tr')
-  const shown = tickets.filter(t => !s || `${t.title} ${t.message} ${t.topic}`.toLocaleLowerCase('tr').includes(s))
+  const shown = tickets.filter(t => (!s || `${t.title} ${t.message} ${t.topic}`.toLocaleLowerCase('tr').includes(s))
+    && (!flt.status || t.status === flt.status) && (!flt.urgency || t.urgency === flt.urgency)
+    && (!flt.category || t.category === flt.category) && (!flt.mine || t.assignee === me.id))
   const current = tickets.find(t => t.id === sel)
   const logout = async () => { await api('/logout', { method: 'POST' }); setMe(null); setTickets([]); setStats(null); setSel(null); setTab('tickets') }
   const seed = async () => { try { await api('/seed', { method: 'POST' }); reload() } catch (x) { setError(x.message) } }
@@ -349,6 +359,19 @@ export default function App() {
           <section>
             <Composer onError={setError} onCreated={t => { setSel(t.id); reload() }} />
             <input className="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Ticket ara" />
+            <div className="filters">
+              <select aria-label="Durum" value={flt.status} onChange={e => setFlt({ ...flt, status: e.target.value })}>
+                <option value="">Tüm durumlar</option><option value="acik">Açık</option><option value="cozuldu">Yanıtlandı</option><option value="kapali">Kapatıldı</option>
+              </select>
+              <select aria-label="Aciliyet" value={flt.urgency} onChange={e => setFlt({ ...flt, urgency: e.target.value })}>
+                <option value="">Tüm aciliyetler</option>{Object.entries(URG).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+              <select aria-label="Kategori" value={flt.category} onChange={e => setFlt({ ...flt, category: e.target.value })}>
+                <option value="">Tüm kategoriler</option>{Object.entries(CAT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select>
+              <label className="row"><input type="checkbox" checked={flt.mine} onChange={e => setFlt({ ...flt, mine: e.target.checked })} /> Bana atananlar</label>
+            </div>
+            {tickets.length > 0 && shown.length === 0 && <div className="empty">Bu filtreyle ticket yok.</div>}
             {tickets.length === 0 && stats && <div className="empty">Henüz ticket yok.{admin && <><br /><button onClick={seed}>Örnek veriyle dene</button></>}</div>}
             <ul className="list">
               {shown.map(t => {

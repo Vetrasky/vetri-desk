@@ -23,7 +23,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, mail, rag, seed, shield, twofa  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, mail, publicapi, rag, seed, shield, twofa, webhooks  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -527,6 +527,7 @@ def create_ticket(body: NewTicket, uid: int = Depends(user)):
     tid = core.insert_ticket({**f, "user_id": uid, "message": body.message, "created": now,
                               "due": now + core.sla_hours(uid)[f["urgency"]] * 3600})
     core.route(uid, tid, f["category"])
+    webhooks.emit(uid, "ticket.created", tid)
     return _one(tid, uid)
 
 
@@ -534,6 +535,54 @@ def create_ticket(body: NewTicket, uid: int = Depends(user)):
 def list_tickets(uid: int = Depends(user)):
     rows = [_public(t) for t in db.query(TICKETS + " WHERE t.user_id=?", uid)]
     return sorted(rows, key=lambda t: (t["status"] != "acik", ORDER[t["urgency"]], t["due"]))
+
+
+# ---------- hazır cevaplar ve CSV rapor ----------
+class CannedIn(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+    text: str = Field(min_length=1, max_length=4000)
+
+
+@app.get("/api/canned")
+def canned_list(uid: int = Depends(user)):
+    return db.query("SELECT id, title, text FROM canned WHERE user_id=? ORDER BY title, id", uid)
+
+
+@app.post("/api/canned")
+def canned_add(body: CannedIn, w: dict = Depends(admin)):
+    if db.query("SELECT COUNT(*) AS n FROM canned WHERE user_id=?", w["org"])[0]["n"] >= 50:
+        raise HTTPException(409, "En fazla 50 hazır cevap eklenebilir.")
+    db.run("INSERT INTO canned(user_id,title,text) VALUES(?,?,?)", w["org"], body.title.strip(), body.text.strip())
+    return canned_list(w["org"])
+
+
+@app.delete("/api/canned/{cid}")
+def canned_delete(cid: int, w: dict = Depends(admin)):
+    if not db.run("DELETE FROM canned WHERE id=? AND user_id=?", cid, w["org"]):
+        raise HTTPException(404, "Hazır cevap bulunamadı.")
+    return canned_list(w["org"])
+
+
+def _cell(v):
+    """CSV hücresi: Excel'in formül sayacağı başlangıçlar (= + - @) etkisizleştirilir; ticket başlıkları müşteri metninden gelir."""
+    v = "" if v is None else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+@app.get("/api/report.csv")
+def report_csv(days: int = 30, uid: int = Depends(user)):
+    now = time.time()
+    rows = db.query(TICKETS + " WHERE t.user_id=? AND t.created>? ORDER BY t.id", uid, now - max(1, min(days, 3650)) * 86400)
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=";")  # Türkçe Excel ayırıcı olarak noktalı virgül bekler
+    w.writerow(["No", "Oluşturuldu (UTC)", "Başlık", "Kategori", "Aciliyet", "Duygu", "Durum", "Atanan", "Yanıt süresi (saat)", "SLA aşıldı", "Müşteri puanı"])
+    for t in rows:
+        done = t["resolved"]
+        w.writerow([t["id"], time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["created"])), _cell(t["title"]), t["category"], t["urgency"], t["sentiment"],
+                    {"acik": "açık", "cozuldu": "yanıtlandı", "kapali": "kapatıldı"}[t["status"]], _cell(t["assignee_name"]),
+                    round((done - t["created"]) / 3600, 1) if done else "", "evet" if (done or now) > t["due"] else "hayır", t["rating"] or ""])
+    return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="ticket-raporu.csv"'})
 
 
 @app.get("/api/tickets/{tid}/chat")
@@ -598,6 +647,7 @@ def resolve(tid: int, body: Resolve, tasks: BackgroundTasks, w: dict = Depends(w
         biz = db.query("SELECT username FROM users WHERE id=?", uid)[0]["username"]
         tasks.add_task(mail.send, t["email"], f"{biz}: talebiniz hakkında", body.reply)
     core.audit(uid, w["username"], "ticket.resolve", f"#{tid}" + (" (e-posta ile)" if body.email else ""))
+    webhooks.emit(uid, "ticket.resolved", tid)
     return _one(tid, uid)
 
 
@@ -609,6 +659,7 @@ def close(tid: int, w: dict = Depends(who)):
     if not db.run("UPDATE tickets SET status='kapali' WHERE id=? AND status='cozuldu'", tid):
         raise HTTPException(409, "Yalnızca yanıtlanmış ticket kapatılabilir.")
     core.audit(uid, w["username"], "ticket.close", f"#{tid}")
+    webhooks.emit(uid, "ticket.closed", tid)
     return _one(tid, uid)
 
 
@@ -840,6 +891,8 @@ def load_seed(w: dict = Depends(admin)):
 
 
 app.include_router(customer.router)
+app.include_router(publicapi.v1)
+publicapi.register(app, admin)
 app.add_middleware(shield.Shield)  # en dışta: önce istek sınırı, yasak ve gövde boyutu kontrol edilir
 
 dist = ROOT / "frontend" / "dist"

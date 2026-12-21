@@ -9,7 +9,7 @@ from pathlib import Path
 URL = os.getenv("DATABASE_URL", "")
 IS_PG = URL.startswith(("postgres://", "postgresql://"))
 PATH = os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data.db"))
-ID_TABLES = {"users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps"}  # id sütunlu tablolar
+ID_TABLES = {"users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"}  # id sütunlu tablolar
 INT64 = 2 ** 63 - 1
 
 if IS_PG:
@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS notes(
 CREATE INDEX IF NOT EXISTS notes_ticket ON notes(ticket_id);
 CREATE TABLE IF NOT EXISTS otps(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, email TEXT NOT NULL, code TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS apikeys(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, digest TEXT UNIQUE NOT NULL,
+  prefix TEXT NOT NULL, scope TEXT NOT NULL, created REAL NOT NULL, last_used REAL);
+CREATE TABLE IF NOT EXISTS webhooks(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL,
+  fails INTEGER NOT NULL DEFAULT 0, last_status TEXT, last_at REAL);
+CREATE TABLE IF NOT EXISTS canned(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(
   token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(

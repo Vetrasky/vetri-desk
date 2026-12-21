@@ -8,11 +8,12 @@ import time
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, db, rag
+from . import ai, db, rag, webhooks
 
 SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}  # varsayılan; işletme Ayarlar'dan değiştirebilir
 VOUCHER_MAX = 500
 EMAIL = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+EMAIL_OPT = r"^(?:|[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+)$"
 
 
 NO_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # 0/O, 1/I/L karışmasın
@@ -151,11 +152,24 @@ def insert_ticket(fields):
     return db.run(f"INSERT INTO tickets({cols}) VALUES({','.join('?' * len(fields))})", *fields.values())
 
 
+def open_ticket(uid, message, email="", chat_id=None, customer=""):
+    """Analiz bitmeden ticket'ı "insan kontrolü gerekli" olarak açar; analyze_later sonradan doldurur."""
+    now = time.time()
+    return insert_ticket({
+        "user_id": uid, "message": message, "chat_id": chat_id, "customer": customer, "email": email,
+        "created": now, "due": now + sla_hours(uid)["orta"] * 3600, "title": " ".join(message.split())[:60], "summary": "",
+        "category": "diger", "urgency": "orta", "sentiment": "notr", "topic": "", "draft": "", "confidence": 0,
+        "needs_human": 1, "sources": "[]"})
+
+
 def analyze_later(tid, message, uid, email=""):
+    """email yalnızca doğrulanmış/güvenilir müşteri içindir (siparişleri analize girer)."""
     try:
         f = analyze_ticket(message, uid, email, from_customer=True)
     except HTTPException:
+        webhooks.emit(uid, "ticket.created", tid)
         return  # ticket "insan kontrolü gerekli" olarak kalır
     sets = ",".join(f"{k}=?" for k in f)
     db.run(f"UPDATE tickets SET {sets}, due=created+? WHERE id=?", *f.values(), sla_hours(uid)[f["urgency"]] * 3600, tid)
     route(uid, tid, f["category"])
+    webhooks.emit(uid, "ticket.created", tid)

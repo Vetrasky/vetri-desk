@@ -4,7 +4,7 @@ import sys
 
 from backend import db
 
-TABLES = ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "audit", "notes", "otps", "settings")
+TABLES = ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "audit", "notes", "otps", "settings", "canned", "apikeys", "webhooks")
 
 
 def copy(path):

@@ -6,7 +6,7 @@ const LBL = {
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
-  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', 'key.create': 'API anahtarı oluşturdu', 'key.delete': 'API anahtarı sildi', 'webhook.create': 'Webhook ekledi', 'webhook.delete': 'Webhook sildi', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -95,6 +95,83 @@ function Settings({ onError }) {
   )
 }
 
+function Canned({ onError }) {
+  const [items, setItems] = useState([])
+  const [f, setF] = useState({ title: '', text: '' })
+  useEffect(() => { api('/canned').then(setItems).catch(x => onError(x.message)) }, [onError])
+  const add = async e => {
+    e.preventDefault()
+    try { setItems(await api('/canned', { json: f })); setF({ title: '', text: '' }) } catch (x) { onError(x.message) }
+  }
+  const del = async id => { try { setItems(await api('/canned/' + id, { method: 'DELETE' })) } catch (x) { onError(x.message) } }
+  return (
+    <section className="card">
+      <h3>Hazır cevaplar</h3>
+      <p className="muted">Temsilciler ticket cevaplarına tek tıkla ekler.</p>
+      {items.map(c => <p key={c.id} className="row between"><span><b>{c.title}</b> — {c.text.slice(0, 80)}{c.text.length > 80 ? '…' : ''}</span><button className="danger" onClick={() => del(c.id)}>Sil</button></p>)}
+      <form className="acctform" onSubmit={add}>
+        <input placeholder="Başlık" value={f.title} maxLength={60} required onChange={e => setF({ ...f, title: e.target.value })} />
+        <textarea placeholder="Cevap metni" value={f.text} maxLength={4000} required rows={3} onChange={e => setF({ ...f, text: e.target.value })} />
+        <button className="primary">Ekle</button>
+      </form>
+    </section>
+  )
+}
+
+function Keys({ onError }) {
+  const [keys, setKeys] = useState([])
+  const [f, setF] = useState({ name: '', scope: 'read' })
+  const [fresh, setFresh] = useState('')
+  useEffect(() => { api('/keys').then(setKeys).catch(x => onError(x.message)) }, [onError])
+  const add = async e => {
+    e.preventDefault()
+    try { const r = await api('/keys', { json: f }); setKeys(r.keys); setFresh(r.key); setF({ name: '', scope: f.scope }) } catch (x) { onError(x.message) }
+  }
+  const del = async id => { try { setKeys(await api('/keys/' + id, { method: 'DELETE' })); setFresh('') } catch (x) { onError(x.message) } }
+  return (
+    <section className="card">
+      <h3>API anahtarları</h3>
+      <p className="muted">Kendi sistemlerin ticket'ları okuyup açabilsin: <code>Authorization: Bearer &lt;anahtar&gt;</code> ile <code>/api/v1/tickets</code>. "Okuma" anahtarı yalnızca listeler, "Yazma" anahtarı ticket de açar.</p>
+      {fresh && <p className="flash" role="status">Anahtarı şimdi kopyala, bir daha gösterilmeyecek: <code>{fresh}</code></p>}
+      {keys.map(k => <p key={k.id} className="row between"><span><b>{k.name}</b> · {k.prefix}… · {k.scope === 'write' ? 'yazma' : 'okuma'} · {k.last_used ? 'son kullanım ' + new Date(k.last_used * 1000).toLocaleString('tr') : 'hiç kullanılmadı'}</span><button className="danger" onClick={() => del(k.id)}>İptal et</button></p>)}
+      <form className="acctform" onSubmit={add}>
+        <input placeholder="Anahtar adı (ör. muhasebe)" value={f.name} maxLength={60} required onChange={e => setF({ ...f, name: e.target.value })} />
+        <select aria-label="Yetki" value={f.scope} onChange={e => setF({ ...f, scope: e.target.value })}><option value="read">Okuma</option><option value="write">Yazma</option></select>
+        <button className="primary">Anahtar oluştur</button>
+      </form>
+    </section>
+  )
+}
+
+function Hooks({ onError }) {
+  const [hooks, setHooks] = useState([])
+  const [url, setUrl] = useState('')
+  const [secret, setSecret] = useState('')
+  const [msg, setMsg] = useState('')
+  useEffect(() => { api('/webhooks').then(setHooks).catch(x => onError(x.message)) }, [onError])
+  const add = async e => {
+    e.preventDefault(); setMsg('')
+    try { const r = await api('/webhooks', { json: { url } }); setHooks(r.webhooks); setSecret(r.secret); setUrl('') } catch (x) { onError(x.message) }
+  }
+  const del = async id => { try { setHooks(await api('/webhooks/' + id, { method: 'DELETE' })) } catch (x) { onError(x.message) } }
+  const test = async id => {
+    try { const r = await api(`/webhooks/${id}/test`, { method: 'POST' }); setMsg(r.ok ? 'Test başarılı.' : 'Test başarısız: ' + r.status); setHooks(await api('/webhooks')) } catch (x) { onError(x.message) }
+  }
+  return (
+    <section className="card">
+      <h3>Webhook'lar</h3>
+      <p className="muted">Yeni, yanıtlanan ve kapatılan ticket'larda adresine imzalı JSON gönderilir (Slack, Zapier, kendi sistemin). Başlık: <code>X-Vetri-Signature: sha256=HMAC(gizli anahtar, zaman damgası + "." + gövde)</code>. Yalnızca https ve genel internet adresleri.</p>
+      {secret && <p className="flash" role="status">Gizli anahtarı şimdi kopyala, bir daha gösterilmeyecek: <code>{secret}</code></p>}
+      {hooks.map(h => <p key={h.id} className="row between"><span>{h.url} · {h.last_status ? `son: ${h.last_status}` : 'henüz gönderilmedi'}{h.fails >= 20 && ' · durduruldu'}</span><span className="row"><button onClick={() => test(h.id)}>Dene</button><button className="danger" onClick={() => del(h.id)}>Sil</button></span></p>)}
+      {msg && <p className="flash" role="status">{msg}</p>}
+      <form className="acctform" onSubmit={add}>
+        <input type="url" placeholder="https://hooks.slack.com/services/…" value={url} maxLength={500} required onChange={e => setUrl(e.target.value)} />
+        <button className="primary">Webhook ekle</button>
+      </form>
+    </section>
+  )
+}
+
 function Customer({ onError }) {
   const [email, setEmail] = useState('')
   const [msg, setMsg] = useState('')
@@ -152,6 +229,9 @@ export default function Admin({ me, onError }) {
     <div className="docs">
       <Team me={me} onError={onError} />
       <Settings onError={onError} />
+      <Canned onError={onError} />
+      <Keys onError={onError} />
+      <Hooks onError={onError} />
       <Customer onError={onError} />
       <Audit onError={onError} />
     </div>

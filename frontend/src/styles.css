@@ -180,3 +180,6 @@ select { font: inherit; color: inherit; border-radius: 10px; border: 1px solid v
 
 .recovery { border: 1px dashed var(--yuksek); border-radius: 12px; padding: 12px; margin: 8px 0; }
 .recovery code, .secret { display: block; overflow-wrap: anywhere; letter-spacing: .05em; user-select: all; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.filters select { flex: 1 1 120px; }
