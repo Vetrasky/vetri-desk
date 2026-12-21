@@ -126,7 +126,8 @@ def settings(uid):
     """İşletme ayarları: SLA süreleri (saat), kategori → temsilci yönlendirmesi, dengeli dağıtım."""
     rows = db.query("SELECT data FROM settings WHERE user_id=?", uid)
     saved = json.loads(rows[0]["data"]) if rows else {}
-    return {"sla": {**SLA_HOURS, **saved.get("sla", {})}, "routes": saved.get("routes", {}), "balance": bool(saved.get("balance"))}
+    return {"sla": {**SLA_HOURS, **saved.get("sla", {})}, "routes": saved.get("routes", {}), "balance": bool(saved.get("balance")),
+            "require_2fa": bool(saved.get("require_2fa"))}
 
 
 def sla_hours(uid):

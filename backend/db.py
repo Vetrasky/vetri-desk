@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS users(
   portal TEXT, apikey TEXT, org INTEGER, role TEXT NOT NULL DEFAULT 'admin');
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sso_states(
+  state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, user_id INTEGER, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sso_links(
+  identity TEXT PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS docs(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tickets(
@@ -79,7 +83,7 @@ COLUMNS = (
     ("users", "portal", "TEXT"), ("users", "apikey", "TEXT"),
     ("users", "totp", "TEXT"), ("users", "totp_new", "TEXT"), ("users", "totp_last", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "recovery", "TEXT NOT NULL DEFAULT '[]'"),
-    ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
+    ("sessions", "sso", "INTEGER NOT NULL DEFAULT 0"), ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
     ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "rating", "INTEGER"),

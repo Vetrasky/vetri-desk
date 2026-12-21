@@ -11,7 +11,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, main, rag, shield, twofa, webhooks
+from backend import ai, core, customer, db, evalset, mail, main, rag, shield, sso, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -26,7 +26,7 @@ def client(name):
 def clean(monkeypatch):
     shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks", "sso_states", "sso_links"):
         db.run(f"DELETE FROM {t}")
     if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
         for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"):
@@ -597,10 +597,10 @@ def test_csv_import_needs_all_columns():
 
 def test_invite_code(monkeypatch):
     anon = TestClient(main.app)
-    assert anon.get("/api/config").json() == {"invite": False, "public": "", "reset": False}
+    assert anon.get("/api/config").json() == {"invite": False, "public": "", "reset": False, "sso": ""}
     monkeypatch.setenv("INVITE_CODE", "gizli")
     monkeypatch.setenv("PUBLIC_URL", "https://destek.firma.com/")
-    assert anon.get("/api/config").json() == {"invite": True, "public": "https://destek.firma.com", "reset": False}
+    assert anon.get("/api/config").json() == {"invite": True, "public": "https://destek.firma.com", "reset": False, "sso": ""}
     body = {"username": "yeni", "password": "secret12"}
     assert anon.post("/api/register", json=body).status_code == 403
     assert anon.post("/api/register", json={**body, "invite": "yanlis"}).status_code == 403
@@ -1349,10 +1349,10 @@ def api_routes():
 
 
 def test_every_api_route_is_either_public_or_needs_a_session():
-    public = {"/api/health", "/api/config", "/api/login", "/api/register", "/api/logout", "/api/v1/orders", "/api/forgot", "/api/reset"}
+    public = {"/api/health", "/api/config", "/api/login", "/api/register", "/api/logout", "/api/v1/orders", "/api/forgot", "/api/reset", "/api/sso/start", "/api/sso/callback"}
     for r in api_routes():
         calls = walk(r.dependant)
-        assert r.path in public or r.path.startswith("/api/c/") or main.who in calls, r.path
+        assert r.path in public or r.path.startswith("/api/c/") or main.who in calls or main.who_raw in calls or any(getattr(f, "__qualname__", "").startswith("key_org") for f in calls), r.path
 
 
 def test_agents_get_403_on_every_admin_route():
@@ -1985,3 +1985,158 @@ def test_webhook_https_verifies_certificate_against_hostname(monkeypatch, tmp_pa
     db.run("UPDATE webhooks SET url=?", f"https://127.0.0.1:{srv.server_port}/in")  # ad uyuşmazlığı: sertifika localhost için
     assert c.post(f"/api/webhooks/{hid}/test").json()["ok"] is False
     srv.shutdown()
+
+
+# ---------- kurumsal giriş (OIDC) ----------
+def idp(monkeypatch, **claims):
+    import base64
+    from urllib.parse import parse_qs
+    for k, v in dict(OIDC_ISSUER="https://idp.test", OIDC_CLIENT_ID="cid", OIDC_CLIENT_SECRET="sec", PUBLIC_URL="https://destek.firma.com").items():
+        monkeypatch.setenv(k, v)
+    sso._disco.update(at=0.0, doc=None)
+    monkeypatch.setattr(sso, "_get", lambda url: {"issuer": "https://idp.test", "authorization_endpoint": "https://idp.test/auth", "token_endpoint": "https://idp.test/token"})
+    st = {"sub": "u-1", "posts": []}
+
+    def token(url, data):
+        st["posts"].append(data)
+        c = {"iss": "https://idp.test", "aud": "cid", "sub": st["sub"], "exp": time.time() + 300, "nonce": st["qs"]["nonce"][0], **claims}
+        c = {k: v for k, v in c.items() if v is not None}
+        return {"id_token": "x." + base64.urlsafe_b64encode(json.dumps(c).encode()).rstrip(b"=").decode() + ".y"}
+    monkeypatch.setattr(sso, "_post", token)
+
+    def go(url):  # kimlik sağlayıcıda giriş yapılmış gibi: yetkilendirme adresi -> geri dönüş adresi
+        assert url.startswith("https://idp.test/auth?")
+        st["qs"] = parse_qs(url.split("?", 1)[1])
+        return st["qs"]["state"][0]
+    st["go"] = go
+    return st
+
+
+def callback(st, state, client_=None, **extra):
+    return (client_ or TestClient(main.app)).get("/api/sso/callback", params={"code": "kod", "state": state, **extra}, follow_redirects=False)
+
+
+def sso_link(c, st, password="secret12"):
+    r = c.post("/api/sso/link", json={"password": password})
+    return r if r.status_code != 200 else (callback(st, st["go"](r.json()["url"])))
+
+
+def test_sso_is_off_without_configuration():
+    anon = TestClient(main.app)
+    assert anon.get("/api/config").json()["sso"] == ""
+    assert anon.get("/api/sso/start", follow_redirects=False).status_code == 404
+    assert client("ali").post("/api/sso/link", json={"password": "secret12"}).status_code == 404
+
+
+def test_sso_link_then_login(monkeypatch):
+    st = idp(monkeypatch)
+    c = client("ali")
+    assert TestClient(main.app).get("/api/config").json()["sso"] == "Kurumsal giriş"
+    assert c.post("/api/sso/link", json={"password": "yanlis"}).status_code == 401
+    r = sso_link(c, st)
+    assert r.status_code == 303 and r.headers["location"] == "https://destek.firma.com/?sso=bagli" and "set-cookie" not in r.headers
+    q = st["qs"]
+    assert q["client_id"] == ["cid"] and q["code_challenge_method"] == ["S256"] and q["redirect_uri"] == ["https://destek.firma.com/api/sso/callback"] and q["scope"] == ["openid"]
+    import base64
+    import hashlib
+    sent = st["posts"][0]
+    assert q["code_challenge"][0] == base64.urlsafe_b64encode(hashlib.sha256(sent["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+    assert sent["client_secret"] == "sec" and sent["grant_type"] == "authorization_code"
+    assert c.get("/api/me").json()["sso"] is True
+    other = TestClient(main.app)
+    start = other.get("/api/sso/start", follow_redirects=False)
+    assert start.status_code == 303
+    done = callback(st, st["go"](start.headers["location"]), other)
+    assert done.headers["location"] == "https://destek.firma.com/?sso=ok" and "session=" in done.headers["set-cookie"]
+    assert other.get("/api/me").json()["username"] == "ali"
+    assert any(a["action"] == "login.sso" for a in c.get("/api/audit").json())
+
+
+def test_sso_state_is_single_use_and_bad_tokens_are_rejected(monkeypatch):
+    st = idp(monkeypatch)
+    sso_link(client("ali"), st)
+
+    st = idp(monkeypatch)
+    for bad in ({"iss": "https://kotu.test"}, {"aud": "baska"}, {"aud": ["a", "b"]}, {"exp": time.time() - 5}, {"nonce": "eski"}, {"sub": None}, {"exp": "yarin"}):
+        st = idp(monkeypatch, **bad)
+        a = TestClient(main.app)
+        r = callback(st, st["go"](a.get("/api/sso/start", follow_redirects=False).headers["location"]), a)
+        assert r.headers["location"].endswith("?sso=hata") and "set-cookie" not in r.headers, bad
+    st = idp(monkeypatch, aud=["x", "cid"])  # birden çok hedef kitle: biri bizse geçerli
+    a = TestClient(main.app)
+    state = st["go"](a.get("/api/sso/start", follow_redirects=False).headers["location"])
+    assert callback(st, state, a).headers["location"].endswith("?sso=ok")
+    assert callback(st, state, TestClient(main.app)).headers["location"].endswith("?sso=hata")  # aynı state ikinci kez kullanılamaz
+    assert callback(st, "uydurma").headers["location"].endswith("?sso=hata")
+    assert callback(st, "x", error="access_denied").headers["location"].endswith("?sso=iptal")
+
+
+def test_sso_unknown_identity_and_conflicts(monkeypatch):
+    st = idp(monkeypatch)
+    ali, veli = client("ali"), client("veli")
+    anon = TestClient(main.app)
+    r = callback(st, st["go"](anon.get("/api/sso/start", follow_redirects=False).headers["location"]), anon)
+    assert r.headers["location"].endswith("?sso=yok") and "set-cookie" not in r.headers  # e-postayla otomatik hesap yok
+    assert sso_link(ali, st).headers["location"].endswith("?sso=bagli")
+    assert sso_link(veli, st).headers["location"].endswith("?sso=baska")  # aynı kimlik iki hesaba bağlanamaz
+    st["sub"] = "u-2"
+    assert sso_link(ali, st).headers["location"].endswith("?sso=bagli")  # yeniden bağlama eskisini değiştirir
+    assert db.query("SELECT COUNT(*) AS n FROM sso_links")[0]["n"] == 1
+    assert ali.delete("/api/sso/link").status_code == 200 and ali.get("/api/me").json()["sso"] is False
+
+
+def test_password_reset_by_admin_unlinks_sso(monkeypatch):
+    st = idp(monkeypatch)
+    c = client("ali")
+    agent = team(c, "ayse")
+    sso_link(agent, st)
+    mid = [m for m in c.get("/api/team").json() if m["username"] == "ayse"][0]["id"]
+    assert db.query("SELECT COUNT(*) AS n FROM sso_links")[0]["n"] == 1
+    c.post(f"/api/team/{mid}/password", json={"password": "yeni-sifre-1"})
+    assert db.query("SELECT COUNT(*) AS n FROM sso_links")[0]["n"] == 0
+
+
+# ---------- 2FA zorunluluğu ----------
+def enable_2fa(c):
+    secret = c.post("/api/2fa/setup").json()["secret"]
+    assert c.post("/api/2fa/enable", json={"code": twofa.code(secret, twofa.step())}).status_code == 200
+    return secret
+
+
+def test_require_2fa_blocks_members_without_it_until_they_enable_it():
+    c = client("ali")
+    agent = team(c, "ayse")
+    body = {"sla": main.SLA_HOURS, "require_2fa": True}
+    assert c.put("/api/settings", json=body).status_code == 409  # yönetici önce kendi 2FA'sını açmalı
+    enable_2fa(c)
+    assert c.put("/api/settings", json=body).status_code == 200
+    assert c.get("/api/settings").json()["require_2fa"] is True and c.get("/api/tickets").status_code == 200
+    assert agent.get("/api/tickets").status_code == 403 and "zorunlu" in agent.get("/api/tickets").json()["detail"]
+    me = agent.get("/api/me").json()
+    assert me["must_2fa"] is True and me["totp"] is False
+    assert agent.post("/api/2fa/setup").status_code == 200  # 2FA kurulumu ve hesap uçları açık kalır
+    secret = agent.post("/api/2fa/setup").json()["secret"]
+    assert agent.post("/api/2fa/enable", json={"code": twofa.code(secret, twofa.step())}).status_code == 200
+    assert agent.get("/api/tickets").status_code == 200 and agent.get("/api/me").json()["must_2fa"] is False
+
+
+def test_require_2fa_does_not_affect_customers_or_api_keys():
+    c, tk = seeded()
+    enable_2fa(c)
+    c.put("/api/settings", json={"sla": main.SLA_HOURS, "require_2fa": True})
+    key = make_key(c)
+    assert TestClient(main.app).get("/api/v1/tickets", headers=bearer(key)).status_code == 200
+    assert cust_login(tk).status_code == 200
+
+
+def test_sso_session_counts_as_strong_but_password_session_does_not(monkeypatch):
+    st = idp(monkeypatch)
+    c = client("ali")
+    agent = team(c, "ayse")
+    sso_link(agent, st)
+    enable_2fa(c)
+    c.put("/api/settings", json={"sla": main.SLA_HOURS, "require_2fa": True})
+    assert agent.get("/api/tickets").status_code == 403  # şifreyle açılmış oturum 2FA'sız geçemez
+    via = TestClient(main.app)
+    callback(st, st["go"](via.get("/api/sso/start", follow_redirects=False).headers["location"]), via)
+    assert via.get("/api/tickets").status_code == 200  # kimlik sağlayıcının doğrulamasıyla açılan oturum geçer

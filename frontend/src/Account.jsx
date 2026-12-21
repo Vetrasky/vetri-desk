@@ -1,7 +1,14 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from './App'
 
-export default function Account({ me, onError }) {
+export default function Account({ me, onError, onChanged }) {
+  const [sso, setSso] = useState({ name: '', linked: me.sso, password: '' })
+  useEffect(() => { api('/config').then(c => setSso(s => ({ ...s, name: c.sso }))).catch(() => {}) }, [])
+  const linkSso = async e => {
+    e.preventDefault()
+    try { location.href = (await api('/sso/link', { json: { password: sso.password } })).url } catch (x) { onError(x.message) }
+  }
+  const unlinkSso = async () => { try { await api('/sso/link', { method: 'DELETE' }); setSso({ ...sso, linked: false }) } catch (x) { onError(x.message) } }
   const [f, setF] = useState({ old: '', new: '', again: '', code: '' })
   const [msg, setMsg] = useState('')
   const [tf, setTf] = useState({ code: '', password: '' })
@@ -17,11 +24,11 @@ export default function Account({ me, onError }) {
   const startSetup = async () => { try { setSetup(await api('/2fa/setup', { method: 'POST' })) } catch (x) { onError(x.message) } }
   const enable = async e => {
     e.preventDefault()
-    try { setRecovery((await api('/2fa/enable', { json: { code: tf.code } })).recovery); setSetup(null); setTotp(true); setTf({ code: '', password: '' }) } catch (x) { onError(x.message) }
+    try { setRecovery((await api('/2fa/enable', { json: { code: tf.code } })).recovery); setSetup(null); setTotp(true); setTf({ code: '', password: '' }); onChanged?.() } catch (x) { onError(x.message) }
   }
   const disable = async e => {
     e.preventDefault()
-    try { await api('/2fa/disable', { json: tf }); setTotp(false); setRecovery(null); setTf({ code: '', password: '' }) } catch (x) { onError(x.message) }
+    try { await api('/2fa/disable', { json: tf }); setTotp(false); setRecovery(null); setTf({ code: '', password: '' }); onChanged?.() } catch (x) { onError(x.message) }
   }
   const submit = async e => {
     e.preventDefault()
@@ -46,6 +53,18 @@ export default function Account({ me, onError }) {
         </form>
         {msg && <p className="flash" role="status">{msg}</p>}
       </section>
+      {sso.name && (
+        <section className="card">
+          <h3>{sso.name}</h3>
+          {sso.linked
+            ? <p className="row between"><span>Bu hesap {sso.name} ile bağlı; giriş ekranından tek tıkla girebilirsin.</span><button className="danger" onClick={unlinkSso}>Bağlantıyı kaldır</button></p>
+            : <form className="acctform" onSubmit={linkSso}>
+              <p className="muted">Şifreni onaylayıp {sso.name} hesabına bağla; sonra o hesapla tek tıkla girersin.</p>
+              <input type="password" placeholder="Şifren (onay için)" value={sso.password} required autoComplete="current-password" onChange={e => setSso({ ...sso, password: e.target.value })} />
+              <button className="primary">Hesabı bağla</button>
+            </form>}
+        </section>
+      )}
       <section className="card">
         <h3>E-posta</h3>
         <p className="muted">Şifreni unutursan sıfırlama linki bu adrese gelir (sunucuda e-posta ayarlı olmalı).</p>

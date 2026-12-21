@@ -25,12 +25,16 @@ export function useOrigin() {
   return origin
 }
 
+const SSO_MSG = { hata: 'Kurumsal girişte hata oluştu, tekrar dene.', iptal: 'Kurumsal giriş iptal edildi.', yok: 'Bu kurumsal hesap hiçbir kullanıcıya bağlı değil. Önce şifrenle giriş yapıp Hesabım sekmesinden bağla.', baska: 'Bu kurumsal hesap başka bir kullanıcıya bağlı.', bagli: 'Kurumsal hesap bağlandı.' }
+const SSO_NOTICE = SSO_MSG[new URLSearchParams(location.search).get('sso')] || ''
+if (location.search.includes('sso=')) history.replaceState(null, '', location.pathname + location.hash)
+
 function Login({ onDone }) {
   const token = (location.hash.match(/^#\/reset\/([\w-]+)/) || [])[1]
   const [mode, setMode] = useState(token ? 'reset' : 'login')
   const [f, setF] = useState({ username: '', password: '', again: '', invite: '', code: '' })
   const [needCode, setNeedCode] = useState(false)
-  const [err, setErr] = useState('')
+  const [err, setErr] = useState(SSO_NOTICE && SSO_NOTICE !== SSO_MSG.bagli ? SSO_NOTICE : '')
   const [info, setInfo] = useState('')
   const [cfg, setCfg] = useState({})
   useEffect(() => { api('/config').then(setCfg).catch(() => {}) }, [])
@@ -71,6 +75,7 @@ function Login({ onDone }) {
       {err && <p className="err">{err}</p>}
       {info && <p className="flash" role="status">{info}</p>}
       <button className="primary">{title}</button>
+      {mode === 'login' && cfg.sso && <button type="button" onClick={() => { location.href = '/api/sso/start' }}>{cfg.sso} ile giriş</button>}
       {mode === 'login' && cfg.reset && <button type="button" className="link" onClick={() => go('forgot')}>Şifremi unuttum</button>}
       {mode === 'login' && <button type="button" className="link" onClick={() => go('register')}>Hesabın yok mu? Kayıt ol</button>}
       {mode !== 'login' && <button type="button" className="link" onClick={() => go('login')}>Giriş ekranına dön</button>}
@@ -306,7 +311,7 @@ export default function App() {
   const [sel, setSel] = useState(null)
   const [search, setSearch] = useState('')
   const [flt, setFlt] = useState({ status: '', urgency: '', category: '', mine: false })
-  const [error, setError] = useState('')
+  const [error, setError] = useState(SSO_NOTICE === SSO_MSG.bagli ? SSO_NOTICE : '')
   const [now, setNow] = useState(Date.now())
   const [copied, setCopied] = useState(false)
   const origin = useOrigin()
@@ -320,7 +325,7 @@ export default function App() {
   }, [])
   useEffect(() => { check() }, [check])
   useEffect(() => {
-    if (!me) return
+    if (!me || me.must_2fa) return
     reload()
     const id = setInterval(reload, 5000)
     return () => clearInterval(id)
@@ -345,16 +350,17 @@ export default function App() {
       <header>
         <div className="brand">V.E.T.R.I. <span>Desk</span></div>
         <nav>
-          {[['tickets', "Ticket'lar"], ['dash', 'Dashboard'], ...(admin ? [['orders', 'Siparişler'], ['docs', 'Kurallar'], ['admin', 'Yönetim']] : []), ['account', 'Hesabım']].map(([k, l]) => (
+          {(me.must_2fa ? [['account', 'Hesabım']] : [['tickets', "Ticket'lar"], ['dash', 'Dashboard'], ...(admin ? [['orders', 'Siparişler'], ['docs', 'Kurallar'], ['admin', 'Yönetim']] : []), ['account', 'Hesabım']]).map(([k, l]) => (
             <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>
           ))}
         </nav>
         <button onClick={() => navigator.clipboard.writeText(`${origin}/#/p/${me.portal}`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000) })}>{copied ? 'Kopyalandı' : 'Müşteri linkini kopyala'}</button>
         <button onClick={logout}>Çıkış ({me.username})</button>
       </header>
+      {me.must_2fa && <div className="alarm">Yöneticin iki adımlı doğrulamayı zorunlu kıldı. Devam etmek için aşağıdan etkinleştir.</div>}
       {error && <div className="toast" role="alert" onClick={() => setError('')}>{error}<b>×</b></div>}
       {stats?.alarms.map(a => <div className="alarm" key={a.topic}>Toplu sorun alarmı: son 24 saatte {a.count} açık ticket — {a.topic}</div>)}
-      {tab === 'tickets' && (
+      {tab === 'tickets' && !me.must_2fa && (
         <main className="split">
           <section>
             <Composer onError={setError} onCreated={t => { setSel(t.id); reload() }} />
@@ -396,7 +402,7 @@ export default function App() {
       {tab === 'docs' && <Docs onError={setError} />}
       {tab === 'orders' && <Orders onError={setError} me={me} />}
       {tab === 'admin' && <Admin me={me} onError={setError} />}
-      {tab === 'account' && <Account me={me} onError={setError} />}
+      {(tab === 'account' || me.must_2fa) && <Account me={me} onError={setError} onChanged={check} />}
       <Mascot alert={alert} onAlert={() => { setSel(alert.id); setTab('tickets'); clearAlert() }} />
     </div>
   )

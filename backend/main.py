@@ -13,9 +13,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
@@ -23,7 +24,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, mail, publicapi, rag, seed, shield, twofa, webhooks  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, mail, publicapi, rag, seed, shield, sso, twofa, webhooks  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -59,7 +60,7 @@ def health():
 
 @app.get("/api/config")
 def config():
-    return {"invite": bool(os.getenv("INVITE_CODE")), "public": os.getenv("PUBLIC_URL", "").rstrip("/"), "reset": _reset_on()}
+    return {"invite": bool(os.getenv("INVITE_CODE")), "public": os.getenv("PUBLIC_URL", "").rstrip("/"), "reset": _reset_on(), "sso": sso.name()}
 
 
 # ---------- auth ----------
@@ -82,20 +83,28 @@ def _hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 300_000)
 
 
-def _start_session(request, response, user_id):
+def _start_session(request, response, user_id, via_sso=False):
     token = secrets.token_urlsafe(32)
-    db.run("INSERT INTO sessions VALUES(?,?,?)", core.digest(token), user_id, time.time() + 7 * 86400)
+    db.run("INSERT INTO sessions(token,user_id,expires,sso) VALUES(?,?,?,?)", core.digest(token), user_id, time.time() + 7 * 86400, int(via_sso))
     response.set_cookie("session", token, httponly=True, samesite="strict", max_age=7 * 86400,
                         secure=request.url.scheme == "https")
 
 
-def who(session: str | None = Cookie(None)) -> dict:
-    """Oturumun sahibi: org = verilerin ait olduğu işletme (ekip üyeleri için işletme sahibinin kimliği)."""
-    rows = db.query("""SELECT u.id, u.username, u.role, COALESCE(u.org, u.id) AS org FROM sessions s
+def who_raw(session: str | None = Cookie(None)) -> dict:
+    """Oturumun sahibi: org = verilerin ait olduğu işletme (ekip üyeleri için işletme sahibinin kimliği).
+    strong: iki adımlı doğrulama açık ya da oturum kurumsal girişle (kimlik sağlayıcının kendi doğrulamasıyla) açılmış."""
+    rows = db.query("""SELECT u.id, u.username, u.role, COALESCE(u.org, u.id) AS org, (u.totp IS NOT NULL) AS has2fa, s.sso FROM sessions s
                        JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?""", core.digest(session), time.time())
     if not rows:
         raise HTTPException(401, "Giriş yapmalısın.")
-    return rows[0]
+    return {**rows[0], "strong": bool(rows[0]["has2fa"] or rows[0]["sso"])}
+
+
+def who(w: dict = Depends(who_raw)) -> dict:
+    """who_raw + işletme 2FA'yı zorunlu kıldıysa ve oturum güçlü değilse engel. Hesap/2FA uçları who_raw kullanır, kilitlenme olmaz."""
+    if not w["strong"] and core.settings(w["org"])["require_2fa"]:
+        raise HTTPException(403, "Yöneticin iki adımlı doğrulamayı zorunlu kıldı. Hesabım sekmesinden etkinleştir.")
+    return w
 
 
 def user(w: dict = Depends(who)) -> int:
@@ -120,7 +129,7 @@ class PwChange(BaseModel):
 
 
 @app.post("/api/password")
-def password_change(body: PwChange, w: dict = Depends(who), session: str | None = Cookie(None)):
+def password_change(body: PwChange, w: dict = Depends(who_raw), session: str | None = Cookie(None)):
     key = f"pw:{w['id']}"
     guard.check(key, 10, 900)
     row = db.query("SELECT * FROM users WHERE id=?", w["id"])[0]
@@ -142,7 +151,7 @@ class Disable(Code):
 
 
 @app.post("/api/2fa/setup")
-def twofa_setup(w: dict = Depends(who)):
+def twofa_setup(w: dict = Depends(who_raw)):
     if db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]:
         raise HTTPException(409, "İki adımlı doğrulama zaten açık.")
     secret = twofa.new_secret()
@@ -151,7 +160,7 @@ def twofa_setup(w: dict = Depends(who)):
 
 
 @app.post("/api/2fa/enable")
-def twofa_enable(body: Code, w: dict = Depends(who)):
+def twofa_enable(body: Code, w: dict = Depends(who_raw)):
     key = f"2fa:{w['id']}"
     guard.check(key, 10, 900)
     row = db.query("SELECT totp_new FROM users WHERE id=?", w["id"])[0]
@@ -169,7 +178,7 @@ def twofa_enable(body: Code, w: dict = Depends(who)):
 
 
 @app.post("/api/2fa/disable")
-def twofa_disable(body: Disable, w: dict = Depends(who)):
+def twofa_disable(body: Disable, w: dict = Depends(who_raw)):
     key = f"2fa:{w['id']}"
     guard.check(key, 10, 900)
     row = db.query("SELECT * FROM users WHERE id=?", w["id"])[0]
@@ -181,6 +190,84 @@ def twofa_disable(body: Disable, w: dict = Depends(who)):
     db.run("UPDATE users SET totp=NULL, totp_new=NULL, totp_last=0, recovery='[]' WHERE id=?", w["id"])
     core.audit(w["org"], w["username"], "2fa.disable")
     return {"ok": True}
+
+
+# ---------- kurumsal giriş (OIDC) ----------
+def _sso_back(result):
+    return RedirectResponse(os.environ.get("PUBLIC_URL", "").rstrip("/") + f"/?sso={result}", 303)
+
+
+@app.get("/api/sso/start")
+def sso_start(request: Request):
+    if not sso.enabled():
+        raise HTTPException(404, "Kurumsal giriş kapalı.")
+    key = f"sso:{guard.ip(request)}"
+    guard.check(key, 30, 600)
+    guard.hit(key)
+    try:
+        return RedirectResponse(sso.begin(), 303)
+    except (httpx.HTTPError, ValueError, KeyError):
+        return _sso_back("hata")
+
+
+class SsoLink(BaseModel):
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/sso/link")
+def sso_link(body: SsoLink, request: Request, w: dict = Depends(who_raw)):
+    """Giriş yapmış kullanıcıyı kimlik sağlayıcıdaki hesabına bağlamaya başlar (şifre onayı ister: çalınan oturum kalıcı arka kapı bırakamasın)."""
+    if not sso.enabled():
+        raise HTTPException(404, "Kurumsal giriş kapalı.")
+    key = f"pw:{w['id']}"
+    guard.check(key, 10, 900)
+    row = db.query("SELECT pw, salt FROM users WHERE id=?", w["id"])[0]
+    if not hmac.compare_digest(row["pw"], _hash(body.password, row["salt"])):
+        guard.hit(key)
+        raise HTTPException(401, "Şifre hatalı.")
+    try:
+        return {"url": sso.begin(w["id"])}
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise HTTPException(502, "Kimlik sağlayıcıya ulaşılamadı.")
+
+
+@app.delete("/api/sso/link")
+def sso_unlink(w: dict = Depends(who_raw)):
+    db.run("DELETE FROM sso_links WHERE user_id=?", w["id"])
+    core.audit(w["org"], w["username"], "sso.unlink")
+    return {"ok": True}
+
+
+@app.get("/api/sso/callback")
+def sso_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if not sso.enabled() or error or not code or not state:
+        return _sso_back("iptal" if error else "hata")
+    key = f"sso:{guard.ip(request)}"
+    guard.check(key, 30, 600)
+    try:
+        identity, link_to = sso.finish(code, state)
+    except (httpx.HTTPError, ValueError, KeyError):
+        guard.hit(key)
+        return _sso_back("hata")
+    if link_to:
+        rows = db.query("SELECT username, COALESCE(org, id) AS org FROM users WHERE id=?", link_to)
+        if not rows:
+            return _sso_back("hata")
+        db.run("DELETE FROM sso_links WHERE user_id=?", link_to)
+        try:
+            db.run("INSERT INTO sso_links VALUES(?,?)", identity, link_to)
+        except db.IntegrityError:
+            return _sso_back("baska")
+        core.audit(rows[0]["org"], rows[0]["username"], "sso.link")
+        return _sso_back("bagli")
+    rows = db.query("""SELECT u.id, u.username, COALESCE(u.org, u.id) AS org FROM sso_links l JOIN users u ON u.id=l.user_id WHERE l.identity=?""", identity)
+    if not rows:
+        guard.hit(key)
+        return _sso_back("yok")
+    resp = _sso_back("ok")
+    _start_session(request, resp, rows[0]["id"], via_sso=True)
+    core.audit(rows[0]["org"], rows[0]["username"], "login.sso", guard.ip(request))
+    return resp
 
 
 def _reset_on():
@@ -197,7 +284,7 @@ class EmailSet(BaseModel):
 
 
 @app.post("/api/email")
-def email_set(body: EmailSet, w: dict = Depends(who)):
+def email_set(body: EmailSet, w: dict = Depends(who_raw)):
     key = f"pw:{w['id']}"
     guard.check(key, 10, 900)
     row = db.query("SELECT pw, salt FROM users WHERE id=?", w["id"])[0]
@@ -260,6 +347,7 @@ def reset(body: Reset, request: Request):
         raise HTTPException(400, "Link geçersiz ya da süresi dolmuş.")  # aynı link aynı anda iki kez kullanıldı
     _set_password(row["id"], body.password)
     db.run("DELETE FROM sessions WHERE user_id=?", row["id"])
+    db.run("DELETE FROM sso_links WHERE user_id=?", row["id"])
     db.run("DELETE FROM resets WHERE user_id=?", row["id"])
     core.audit(row["org"] or row["id"], row["username"], "password.reset", guard.ip(request))
     return {"ok": True}
@@ -326,7 +414,7 @@ def logout(response: Response, session: str | None = Cookie(None)):
 
 
 @app.get("/api/me")
-def me(w: dict = Depends(who)):
+def me(w: dict = Depends(who_raw)):
     org = w["org"]
     db.run("UPDATE users SET portal=? WHERE id=? AND portal IS NULL", secrets.token_urlsafe(12), org)
     db.run("UPDATE users SET apikey=? WHERE id=? AND apikey IS NULL", secrets.token_urlsafe(24), org)
@@ -334,6 +422,8 @@ def me(w: dict = Depends(who)):
     return {"id": w["id"], "username": w["username"], "role": w["role"], "business": biz["username"], "portal": biz["portal"],
             "totp": bool(db.query("SELECT totp FROM users WHERE id=?", w["id"])[0]["totp"]), "mail": mail.enabled(),
             "email": db.query("SELECT email FROM users WHERE id=?", w["id"])[0]["email"] or "",
+            "sso": bool(db.query("SELECT 1 FROM sso_links WHERE user_id=?", w["id"])),
+            "must_2fa": not w["strong"] and core.settings(org)["require_2fa"],
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
 
 
@@ -377,6 +467,7 @@ def team_remove(mid: int, w: dict = Depends(admin)):
     if mid == w["id"]:
         raise HTTPException(409, "Kendini silemezsin.")
     db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    db.run("DELETE FROM sso_links WHERE user_id=?", mid)
     db.run("UPDATE tickets SET assignee=NULL WHERE assignee=? AND user_id=?", mid, w["org"])
     db.run("DELETE FROM users WHERE id=?", mid)
     core.audit(w["org"], w["username"], "team.remove", rows[0]["username"])
@@ -396,6 +487,7 @@ def team_password(mid: int, body: PwReset, w: dict = Depends(admin)):
         raise HTTPException(409, "Kendi şifreni Hesabım sekmesinden değiştir.")
     _set_password(mid, body.password)
     db.run("DELETE FROM sessions WHERE user_id=?", mid)
+    db.run("DELETE FROM sso_links WHERE user_id=?", mid)  # şifre sıfırlama: olası ele geçirmede kurumsal bağlantı da kopar
     core.audit(w["org"], w["username"], "password.reset", rows[0]["username"])
     return {"ok": True}
 
@@ -417,6 +509,7 @@ class SettingsIn(BaseModel):
     sla: dict[Literal["kritik", "yuksek", "orta", "dusuk"], int]
     routes: dict[Literal["odeme", "iade", "kargo", "teknik", "hesap", "sikayet", "diger"], int | None] = {}
     balance: bool = False
+    require_2fa: bool = False
 
 
 @app.get("/api/settings")
@@ -433,11 +526,13 @@ def settings_put(body: SettingsIn, w: dict = Depends(admin)):
     for member in set(routes.values()):
         if not db.query("SELECT 1 FROM users WHERE id=?1 AND (id=?2 OR org=?2)", member, uid):
             raise HTTPException(404, "Yönlendirmedeki kişi ekipte yok.")
-    data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance})
+    if body.require_2fa and not w["strong"]:
+        raise HTTPException(409, "Önce kendi hesabında iki adımlı doğrulamayı aç, yoksa kendini kilitlersin.")
+    data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance, "require_2fa": body.require_2fa})
     db.run("INSERT INTO settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data", uid, data)
     for urgency, hours in body.sla.items():  # açık ticket'ların bitiş zamanı yeni süreye göre yeniden hesaplanır
         db.run("UPDATE tickets SET due=created+? WHERE user_id=? AND status='acik' AND urgency=?", hours * 3600, uid, urgency)
-    core.audit(uid, w["username"], "settings.update", "SLA " + "/".join(str(body.sla[k]) for k in SLA_HOURS) + f" sa, {len(routes)} yönlendirme, dengeli={'açık' if body.balance else 'kapalı'}")
+    core.audit(uid, w["username"], "settings.update", "SLA " + "/".join(str(body.sla[k]) for k in SLA_HOURS) + f" sa, {len(routes)} yönlendirme, dengeli={'açık' if body.balance else 'kapalı'}, 2FA zorunlu={'evet' if body.require_2fa else 'hayır'}")
     return core.settings(uid)
 
 
