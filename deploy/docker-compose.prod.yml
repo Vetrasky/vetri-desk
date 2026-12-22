@@ -1,0 +1,62 @@
+# Sunucu kurulumu: otomatik HTTPS (Caddy) + PostgreSQL + günlük yedek.
+# Kullanım (deploy/ klasöründe): cp .env.example .env && nano .env && docker compose -f docker-compose.prod.yml up -d --build
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vetri
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD .env içinde tanımlı olmalı}
+      POSTGRES_DB: vetri
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vetri -d vetri"]
+      interval: 5s
+      retries: 10
+
+  app:
+    build: ..
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    env_file: ../.env   # GROQ_API_KEY, SMTP_*, OIDC_*, IMAP_* ... (../.env.example'a bak)
+    environment:
+      DATABASE_URL: postgresql://vetri:${POSTGRES_PASSWORD}@db:5432/vetri
+      PUBLIC_URL: https://${DOMAIN:?DOMAIN .env içinde tanımlı olmalı}
+      PROXY_HOPS: "1"   # önünde yalnızca Caddy var
+    # Port dışarı açılmaz: yalnızca Caddy ulaşır.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data   # sertifikalar burada kalır: silme
+      - caddy_config:/config
+
+  backup:
+    image: postgres:16
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql://vetri:${POSTGRES_PASSWORD}@db:5432/vetri
+      KEEP_DAYS: ${KEEP_DAYS:-14}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ./restore.sh:/restore.sh:ro
+      - ./backups:/backups
+    command: ["bash", "/backup.sh", "loop"]
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

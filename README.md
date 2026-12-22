@@ -23,7 +23,8 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 - **Ekip:** yönetici ve temsilci rolleri, ticket atama, ekibe özel iç not, şifre değiştirme / sıfırlama, iki adımlı doğrulama (TOTP), denetim kaydı, müşteri verisini indirme / silme (KVKK).
 - **Giriş ve ayarlar:** şifremi unuttum e-postası, Google/Microsoft ile kurumsal giriş (OIDC), 2FA zorunluluğu, SLA süreleri ve kategoriye göre otomatik atama.
 - **Kanallar ve entegrasyon:** destek e-postasından ticket (IMAP), cevabı müşteriye e-postayla gönderme, hazır cevaplar, ticket filtreleri, CSV rapor, API anahtarları + `/api/v1/tickets`, imzalı webhook (Slack/Zapier).
-- Ticket durumları: Açık → Yanıtlandı → Kapatıldı.
+- Ticket durumları: Açık → Yanıtlandı → Kapatıldı. SLA aşımında yöneticiye e-posta + webhook, aynı müşterinin talepleri ve ticket birleştirme.
+- Telefonda uygulama gibi kurulur (PWA), açık/koyu tema.
 - **Müşteri:** e-posta koduyla giriş (SMTP varsa), çözülen talebe 1-5 puan; Dashboard'da memnuniyet ortalaması.
 - Müşteri, sipariş no + e-postasıyla başka cihazdan girince önceki taleplerini "Taleplerim" listesinde görür.
 - Dashboard, haftalık rapor, 100 mesajlık doğruluk testi, sesle / ekran görüntüsüyle ticket, V.E.T.R.I. asistanı.
@@ -35,6 +36,7 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 |---|---|
 | `backend/sso.py` | Kurumsal giriş (OIDC, PKCE) |
 | `backend/inbox.py` | IMAP gelen kutusu → ticket |
+| `backend/sla.py` | SLA aşımı izleyicisi (e-posta + webhook) |
 | `backend/webhooks.py` | İmzalı, SSRF korumalı giden webhook |
 | `backend/publicapi.py` | API anahtarları, `/api/v1/tickets`, webhook yönetimi |
 | `backend/db.py` | Veritabanı: tablolar, SQLite / PostgreSQL (`DATABASE_URL`) ortak katmanı |
@@ -60,7 +62,7 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 | `frontend/src/Extras.jsx` | Siparişler, aksiyon, doğruluk testi, bildirim |
 
 ## Yayına alma
-`DEPLOY.md`: Docker, HTTPS, kalıcı disk, yedek.
+`DEPLOY.md` ve `deploy/`: tek komutla HTTPS (Caddy) + PostgreSQL + günlük yedek, geri yükleme.
 
 ## Geliştirme
 - Test: `pip install pytest` → `python -m pytest backend`

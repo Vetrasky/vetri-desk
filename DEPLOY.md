@@ -49,11 +49,20 @@ Sınırları: adres her başlatışta değişir, bilgisayar kapanınca site kapa
 ## Hazır cevaplar, filtre, CSV rapor
 Yönetim'de hazır cevaplar tanımlanır, temsilci ticket cevabına tek tıkla ekler. Ticket listesinde durum/aciliyet/kategori/"bana atananlar" filtresi vardır. Dashboard'dan son 30 günün CSV raporu inen dosya Excel için `;` ayraçlı ve UTF-8'dir; müşteri metninden gelen hücreler formül olarak çalışmasın diye `'` ile başlatılır.
 
+## SLA aşımı uyarısı
+Süresi dolan **açık** ticket için sistem dakikada bir kontrol eder ve her ticket için **bir kez**: `ticket.overdue` webhook'u gönderir, e-posta adresi olan tüm yöneticilere (SMTP tanımlıysa) özet e-posta yollar ve denetim kaydına yazar. Ticket yeniden açılır ya da SLA süresi değiştirilirse bildirim yeniden kurulur. Kapatmak için `SLA_WATCH=0`. Birden çok uygulama süreci çalıştırırsan da aynı ticket için tek bildirim gider (veritabanında atomik işaretlenir).
+
+## Ticket birleştirme ve müşteri geçmişi
+Ticket detayında "Müşterinin diğer talepleri" aynı e-postadan gelen önceki talepleri listeler. "Birleştir" ile açık bir ticket başka bir açık ticket'a katılır: mesajı ve iç notları hedefe taşınır, kaynak "#N ile birleştirildi" notuyla kapanır (denetim kaydı: `ticket.merge`). Birleştirilen ticket puanlanamaz ve çözüm istatistiğine ayrıca sayılmaz.
+
+## Mobil uygulama (PWA) ve tema
+Panel ve müşteri ekranı telefonda "Ana ekrana ekle / Uygulamayı yükle" ile uygulama gibi açılır (HTTPS gerekir; `localhost` hariç). Service worker yalnızca derlenmiş statik dosyaları önbelleğe alır, `/api/` hiçbir zaman önbelleğe alınmaz: çevrimdışıyken panel açılır ama veri gelmez. Başlıktaki ☀/☾ düğmesi açık/koyu temayı değiştirir; varsayılan cihazın ayarıdır, seçim tarayıcıda saklanır.
+
 ## API anahtarları ve webhook
 - **Anahtarlar** (Yönetim): ad + yetki (okuma / yazma). Anahtar yalnızca oluşturulurken görünür, sunucuda hash'i saklanır. Kullanım: `Authorization: Bearer vk_...`
   - `GET /api/v1/tickets?status=acik&limit=50`, `GET /api/v1/tickets/{id}`, `POST /api/v1/tickets` (`{"message": "...", "email": "isteğe bağlı"}`, 201 döner; yapay zekâ analizi arka planda biter, kısa süre sonra GET ile okunur).
   - Eski "mağaza" anahtarı (`/api/v1/orders`) çalışmaya devam eder ve yazma yetkilidir. Hatalı anahtar denemeleri IP başına 10 dakikada 30 ile sınırlıdır.
-- **Webhook** (Yönetim): `ticket.created`, `ticket.resolved`, `ticket.closed` olaylarında adresine JSON gider (`text` alanı Slack uyumludur). Başlıklar: `X-Vetri-Event`, `X-Vetri-Timestamp`, `X-Vetri-Signature: sha256=<HMAC-SHA256(gizli anahtar, zaman damgası + "." + gövde)>`. Doğrularken zaman damgasının yeniliğini de kontrol et. 3 deneme (1 ve 5 sn arayla), art arda 20 başarısızlıkta durdurulur ("Dene" düğmesi tekrar açar).
+- **Webhook** (Yönetim): `ticket.created`, `ticket.resolved`, `ticket.closed`, `ticket.overdue` olaylarında adresine JSON gider (`text` alanı Slack uyumludur). Başlıklar: `X-Vetri-Event`, `X-Vetri-Timestamp`, `X-Vetri-Signature: sha256=<HMAC-SHA256(gizli anahtar, zaman damgası + "." + gövde)>`. Doğrularken zaman damgasının yeniliğini de kontrol et. 3 deneme (1 ve 5 sn arayla), art arda 20 başarısızlıkta durdurulur ("Dene" düğmesi tekrar açar).
   - **SSRF koruması:** yalnızca `https` ve genel internet IP'leri; adres her gönderimde çözülür, bağlantı doğrulanan IP'ye kurulur, sertifika alan adına göre doğrulanır, yönlendirme izlenmez. Yerel ağdaki bir sisteme göndermek gerekiyorsa (geliştirme) `WEBHOOK_ALLOW_PRIVATE=1`.
 
 ## Güvenlik
@@ -74,11 +83,24 @@ ufw default deny incoming && ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 4
 
 ## Bu sürümün sınırları (büyük kurumsal kullanım için)
 - **Veritabanı:** varsayılan SQLite (tek sunucu, küçük-orta trafik). Daha fazlası için `DATABASE_URL` ile PostgreSQL (aşağıda). Uygulama içi güvenlik duvarının sayaçları süreç başına tutulur: birden çok süreç/sunucu çalıştırırsan IP başına sınır süreç sayısı kadar gevşer (giriş ve mesaj sınırları ise veritabanında, ortaktır).
-- **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). Zorunlu kılma ayarı yok. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. SSO (Google/Microsoft) yok. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "Şifremi unuttum" için hesaba e-posta eklenir (Hesabım) ve sunucuda hem `SMTP_*` hem `PUBLIC_URL` tanımlı olmalı; link 30 dakika geçerli, tek kullanımlıdır, 2FA açıksa kod da sorulur, sıfırlanınca tüm oturumlar kapanır. `PUBLIC_URL` zorunludur çünkü link adresi sahte Host başlığından üretilmez. SMTP kapalıysa yönetici şifreyi Yönetim > Ekip'ten sıfırlar (işletme sahibinin kendi şifresi için SMTP gerekir).
+- **Giriş:** kullanıcı adı + şifre, isteğe bağlı iki adımlı doğrulama (Hesabım sekmesi; Google / Microsoft Authenticator ve Authy uyumlu, tek kullanımlık 8 kurtarma kodu, kayıp telefonda yönetici sıfırlar; QR kod yok, kurulum anahtarı elle girilir). 2FA zorunluluğu Yönetim'den açılır. TOTP sırrı veritabanında düz saklanır: veritabanı dosyasını koru. Kurumsal giriş (OIDC) yukarıda anlatılan şekilde isteğe bağlıdır. Şifreyi kullanıcı Hesabım'dan değiştirir, yönetici ekip üyesinin şifresini sıfırlar; "Şifremi unuttum" için hesaba e-posta eklenir (Hesabım) ve sunucuda hem `SMTP_*` hem `PUBLIC_URL` tanımlı olmalı; link 30 dakika geçerli, tek kullanımlıdır, 2FA açıksa kod da sorulur, sıfırlanınca tüm oturumlar kapanır. `PUBLIC_URL` zorunludur çünkü link adresi sahte Host başlığından üretilmez. SMTP kapalıysa yönetici şifreyi Yönetim > Ekip'ten sıfırlar (işletme sahibinin kendi şifresi için SMTP gerekir).
 - **Müşteri girişi:** SMTP tanımlıysa e-postaya gelen 6 haneli kodla giriş açılır (`SMTP_*` değişkenleri, `.env.example`). `OTP_ONLY=1` ile sipariş no + e-posta girişi tamamen kapatılır; kapatmazsan sipariş numarası tahmin edilebilen mağazalarda zayıf kalır. Gerçek bir SMTP sunucusuyla henüz denenmedi, yalnızca sahte sunucuyla.
-- Kesintisiz çalışma (SLA), yedekleme otomasyonu, izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
+- Kesintisiz çalışma garantisi (uptime), izleme ve resmî güvenlik denetimi bu yazılımın dışındadır; sunucu ve süreç tarafında sen kurmalısın.
 
-## Seçenek A: kendi sunucun (VPS)
+## Önerilen: hazır sunucu paketi (`deploy/`)
+Caddy (otomatik HTTPS) + PostgreSQL + günlük yedek tek komutla kalkar. Uygulama portu dışarı açılmaz, yalnızca Caddy 80/443'ü dinler.
+1. Alan adının A kaydını sunucunun IP'sine yönlendir; sunucuda Docker ve Compose kur; 80 ve 443 portları açık olsun.
+2. `git clone https://github.com/Vetrasky/vetri-desk && cd vetri-desk`
+3. `cp .env.example .env` → `GROQ_API_KEY`, `INVITE_CODE`, istersen `SMTP_*` doldur. (`DATABASE_URL`, `PUBLIC_URL`, `PROXY_HOPS` paket tarafından verilir; `.env`'e yazma.)
+4. `cd deploy && cp .env.example .env` → `DOMAIN` ve `POSTGRES_PASSWORD` (örn. `openssl rand -hex 24`) doldur.
+5. `docker compose -f docker-compose.prod.yml up -d --build` → `https://alan.adin` açılır, ilk kayıt yöneticidir.
+- **Yedek:** `backup` servisi `deploy/backups/` altına günde bir `vetri-*.sql.gz` yazar, `KEEP_DAYS` (14) günden eskiyi siler. Yedekleri başka bir makineye de kopyala (aynı disk bozulursa ikisi birden gider): ör. `rsync -a deploy/backups/ kullanici@baska-makine:yedekler/`.
+- **Elle yedek:** `docker compose -f docker-compose.prod.yml exec backup bash /backup.sh`
+- **Geri yükleme:** `docker compose -f docker-compose.prod.yml stop app`, sonra `docker compose -f docker-compose.prod.yml exec -e RESTORE_YES=1 backup bash /restore.sh /backups/vetri-XXXX.sql.gz`, sonra `... start app`. Mevcut veri silinir; onay değişkeni olmadan betik çalışmaz, bozuk arşivde veriye dokunmadan durur.
+- **Güncelleme:** `git pull && docker compose -f docker-compose.prod.yml up -d --build` (veri ve sertifikalar volume'larda kalır).
+- **Test durumu:** yedek/geri yükleme betikleri gerçek PostgreSQL 16'ya karşı denendi (yedek, onaysız geri yüklemenin reddi, bozuk arşivde durma, başarısız yedekte artık dosya kalmaması, eski yedeğin silinmesi). `docker-compose.prod.yml` ve Caddy yapılandırması yazarın ortamında çalıştırılamadı (Docker yok): ilk kurulumda `docker compose ... logs caddy app` ile kontrol et.
+
+## Seçenek A: elle Docker (tek konteyner, SQLite)
 ```sh
 git clone <repo> && cd ticket-bot      # ya da zip'i çıkar
 cp .env.example .env                    # GROQ_API_KEY ve INVITE_CODE'u doldur

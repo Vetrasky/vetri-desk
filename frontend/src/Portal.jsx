@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot } from './App'
+import { ThemeToggle } from './theme'
 
 const store = {
   get: k => { try { return localStorage.getItem(k) } catch { return null } },
@@ -164,6 +165,7 @@ export default function Portal({ token: portal }) {
         <Bot size={40} />
         <div><b>{info.business}</b><span>V.E.T.R.I. destek asistanı</span></div>
         {msgs.length > 0 && <button className="link" onClick={fresh}>Yeni sohbet</button>}
+        <ThemeToggle />
       </header>
       <Account portal={portal} info={info} token={cust} chats={chats} current={key} onOpen={open} onToken={setToken} onLogout={() => { setToken(null); fresh() }} />
       <div className="msgs" aria-live="polite">

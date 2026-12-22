@@ -4,6 +4,7 @@ import { Customer, Transcript } from './TicketChat'
 import Admin from './Admin'
 import Account from './Account'
 import { Assign, Notes } from './Triage'
+import { ThemeToggle } from './theme'
 
 export const URG = { kritik: 'Kritik', yuksek: 'Yüksek', orta: 'Orta', dusuk: 'Düşük' }
 export const CAT = { odeme: 'Ödeme', iade: 'İade', kargo: 'Kargo', teknik: 'Teknik', hesap: 'Hesap', sikayet: 'Şikâyet', diger: 'Diğer' }
@@ -88,7 +89,7 @@ export function Bot({ size = 64 }) {
     <svg className="bot" width={size} height={size} viewBox="0 0 100 100" aria-hidden="true">
       <line x1="50" y1="8" x2="50" y2="24" stroke="currentColor" strokeWidth="3" />
       <circle className="antenna" cx="50" cy="8" r="6" />
-      <rect x="14" y="24" width="72" height="62" rx="24" fill="#0d1b26" stroke="currentColor" strokeWidth="3" />
+      <rect x="14" y="24" width="72" height="62" rx="24" fill="var(--panel)" stroke="currentColor" strokeWidth="3" />
       <g className="eyes"><rect x="32" y="44" width="11" height="20" rx="5.5" /><rect x="57" y="44" width="11" height="20" rx="5.5" /></g>
     </svg>
   )
@@ -375,6 +376,7 @@ export default function App() {
           ))}
         </nav>
         <button onClick={() => navigator.clipboard.writeText(`${origin}/#/p/${me.portal}`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000) })}>{copied ? 'Kopyalandı' : 'Müşteri linkini kopyala'}</button>
+        <ThemeToggle />
         <button onClick={logout}>Çıkış ({me.username})</button>
       </header>
       {me.must_2fa && <div className="alarm">Yöneticin iki adımlı doğrulamayı zorunlu kıldı. Devam etmek için aşağıdan etkinleştir.</div>}

@@ -3,6 +3,10 @@ import { createRoot } from 'react-dom/client'
 import App from './App'
 import Portal from './Portal'
 import './styles.css'
+import { initTheme } from './theme'
+
+initTheme()
+if ('serviceWorker' in navigator && location.protocol !== 'file:') addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}))
 
 const subscribe = f => { addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }
 function Root() {
