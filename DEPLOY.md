@@ -67,6 +67,16 @@ Dashboard'da yöneticilere: son 7/14/30 günde açılan ticket'ların SLA uyumu 
 ## Yardım merkezi
 Yönetim'de yazdığın makaleler (en çok 100) müşteri ekranında "Sık sorulan sorular" altında **herkese açık** görünür ve sohbet asistanı cevaplarını bunlara da dayandırır. İç bilgi yazma.
 
+## Büyük veri: sayfalama ve arama
+Ticket listesi 100'er yüklenir ("Daha fazla göster", en çok 500); filtre ve arama sunucuda yapılır (büyük/küçük harf ve I/İ/ı farkı gözetilmez). `GET /api/tickets` parametreleri: `status, urgency, category, mine, q, email, tag, limit`; toplam eşleşme `X-Total-Count` başlığındadır. 20.000 ticket'lık deneme verisinde (SQLite, yazarın ortamı) liste 924 ms / 20 MB'tan 21 ms / 106 KB'a, istatistik 191 ms'den 26 ms'ye indi.
+
+## Ekip bildirimleri
+- **E-posta** (`SMTP_*` gerekir): sana ticket atanınca (elle ya da otomatik) ve müşteri yeniden yazınca. Atanmamış ticket'ta yanıt bildirimi yöneticilere gider. Aynı ticket için yanıt bildirimi 10 dakikada birdir. Herkes Hesabım'dan kapatabilir.
+- **Tarayıcı:** Hesabım'dan cihaz bazında açılır; yalnızca panel açıkken (arka plan sekmesi dahil) çalışır. Panel kapalıyken bildirim (Web Push) yoktur.
+
+## Otomatik kapatma ve etiketler
+Yönetim > SLA: yanıtlanan ticket kaç gün sonra kapansın (0 = kapalı, en çok 90). Kapanınca `ticket.closed` webhook'u gider. `SLA_WATCH=0` bu işi de durdurur. Ticket'lara en çok 10 etiket eklenir; listede etikete göre filtrelenir, CSV raporunda ayrı sütundur.
+
 ## Mobil uygulama (PWA) ve tema
 Panel ve müşteri ekranı telefonda "Ana ekrana ekle / Uygulamayı yükle" ile uygulama gibi açılır (HTTPS gerekir; `localhost` hariç). Service worker yalnızca derlenmiş statik dosyaları önbelleğe alır, `/api/` hiçbir zaman önbelleğe alınmaz: çevrimdışıyken panel açılır ama veri gelmez. Başlıktaki ☀/☾ düğmesi açık/koyu temayı değiştirir; varsayılan cihazın ayarıdır, seçim tarayıcıda saklanır.
 

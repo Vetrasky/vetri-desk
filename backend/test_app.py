@@ -13,7 +13,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, files, mail, inbox, main, rag, shield, sla, sso, twofa, webhooks
+from backend import ai, core, customer, db, evalset, files, mail, inbox, main, notify, rag, shield, sla, sso, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -640,7 +640,8 @@ def test_old_database_is_migrated(monkeypatch, tmp_path):
             CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, no TEXT NOT NULL, customer TEXT NOT NULL,
               product TEXT NOT NULL, status TEXT NOT NULL, amount INTEGER NOT NULL,
               refunded INTEGER NOT NULL DEFAULT 0, voucher INTEGER NOT NULL DEFAULT 0, UNIQUE(user_id, no));
-            CREATE TABLE tickets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, message TEXT NOT NULL, code TEXT);
+            CREATE TABLE tickets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, message TEXT NOT NULL, code TEXT,
+              urgency TEXT, status TEXT NOT NULL DEFAULT 'acik', created REAL, due REAL);  -- ilk sürümden beri olan sütunlar
             INSERT INTO users(username,salt,pw) VALUES('eski',x'00',x'00');
             INSERT INTO orders(user_id,no,customer,product,status,amount) VALUES(1,'X-1','a','b','c',5);""")
     db.init()
@@ -2695,3 +2696,171 @@ def test_open_work_is_counted_for_the_current_assignee(monkeypatch):
     c.post(f"/api/tickets/{tid}/assign", json={"user_id": a.get("/api/me").json()["id"]})
     rows = {x["name"]: x for x in c.get("/api/performance").json()["agents"]}
     assert rows["temsil"]["open"] == 1 and rows["ali"]["open"] == 0 and rows["ali"]["answered"] == 1
+
+
+# ---------- sayfalama ve arama ----------
+def ids_of(r):
+    return [t["id"] for t in r.json()]
+
+
+def test_ticket_list_is_paged_and_counted(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    made = [new(c, f"mesaj {i}")["id"] for i in range(5)]
+    r = c.get("/api/tickets", params={"limit": 2})
+    assert ids_of(r) == made[:2] and r.headers["x-total-count"] == "5"
+    assert c.get("/api/tickets", params={"limit": 0}).status_code == 422
+    assert c.get("/api/tickets", params={"limit": 501}).status_code == 422
+
+
+def test_ticket_list_filters_on_the_server(monkeypatch):
+    c = client("ali")
+    a = team(c, "temsil")
+    fake(monkeypatch, urgency="kritik", category="kargo", title="İstanbul teslimatı")
+    x = new(c, "paket gelmedi")["id"]
+    fake(monkeypatch, urgency="orta", category="iade", title="Fatura")
+    y = new(c, "yüzde %100 iade istiyorum")["id"]
+    a.post(f"/api/tickets/{y}/assign", json={"user_id": a.get("/api/me").json()["id"]})
+    c.post(f"/api/tickets/{x}/resolve", json={"reply": "ok"})
+    get = lambda client_, **p: ids_of(client_.get("/api/tickets", params=p))
+    assert get(c, status="acik") == [y] and get(c, urgency="kritik") == [x] and get(c, category="iade") == [y]
+    assert get(a, mine=True) == [y] and get(c, mine=True) == []
+    assert get(c, q="istanbul") == [x] and get(c, q="PAKET") == [x] and get(c, q="%100") == [y] and get(c, q="%9") == [] and get(c, q="_") == []
+    db.run("UPDATE tickets SET email='a@x.com' WHERE id=?", y)
+    assert get(c, email="a@x.com") == [y]
+    assert get(client("veli"), q="istanbul") == []
+
+
+def test_single_ticket_endpoint_is_isolated(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    tid = new(c)["id"]
+    assert c.get(f"/api/tickets/{tid}").json()["id"] == tid
+    assert client("veli").get(f"/api/tickets/{tid}").status_code == 404
+
+
+def test_closed_tickets_are_listed_newest_first(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    old, recent = new(c, "eski olan")["id"], new(c, "yeni olan")["id"]
+    for t in (old, recent):
+        c.post(f"/api/tickets/{t}/resolve", json={"reply": "ok"})
+    db.run("UPDATE tickets SET resolved=resolved-500 WHERE id=?", old)
+    assert ids_of(c.get("/api/tickets")) == [recent, old]
+
+
+# ---------- ekip bildirimleri ----------
+def mailbox(monkeypatch):
+    sent = []
+    monkeypatch.setattr(mail, "enabled", lambda: True)
+    monkeypatch.setattr(mail, "send", lambda to, subject, body: sent.append((to, subject, body)))
+    monkeypatch.setattr(notify, "submit", lambda fn, *a: fn(*a))
+    return sent
+
+
+def staff(c, name, email):
+    m = team(c, name)
+    db.run("UPDATE users SET email=? WHERE username=?", email, name)
+    return m, m.get("/api/me").json()["id"]
+
+
+def test_assignment_notifies_the_assignee_only_when_someone_else_assigns(monkeypatch):
+    c = client("ali")
+    a, aid = staff(c, "temsil", "temsil@firma.test")
+    sent = mailbox(monkeypatch)
+    fake(monkeypatch)
+    one, two = new(c, "birinci")["id"], new(c, "ikinci")["id"]
+    a.post(f"/api/tickets/{one}/assign", json={"user_id": aid})
+    assert sent == []
+    c.post(f"/api/tickets/{two}/assign", json={"user_id": aid})
+    assert [(to, "[#" in s) for to, s, _ in sent] == [("temsil@firma.test", False)] and f"#{two}" in sent[0][1]
+    c.post(f"/api/tickets/{two}/assign", json={"user_id": aid})
+    assert len(sent) == 1  # zaten onda
+
+
+def test_email_notifications_can_be_switched_off(monkeypatch):
+    c = client("ali")
+    a, aid = staff(c, "temsil", "temsil@firma.test")
+    assert a.get("/api/me").json()["notify"] is True
+    assert a.post("/api/notify", json={"enabled": False}).status_code == 200
+    assert a.get("/api/me").json()["notify"] is False
+    sent = mailbox(monkeypatch)
+    fake(monkeypatch)
+    c.post(f"/api/tickets/{new(c)['id']}/assign", json={"user_id": aid})
+    assert sent == []
+
+
+def test_customer_followup_notifies_assignee_or_admins_once(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    db.run("UPDATE users SET email='patron@firma.test' WHERE username='ali'")
+    _, aid = staff(c, "temsil", "temsil@firma.test")
+    sent = mailbox(monkeypatch)
+    say(portal, "bir şey daha", key, cust)
+    assert [to for to, _, _ in sent] == ["patron@firma.test"]
+    say(portal, "ve bir tane daha", key, cust)
+    assert len(sent) == 1  # aynı ticket için 10 dakikada bir
+    db.run("DELETE FROM hits")
+    db.run("UPDATE tickets SET assignee=? WHERE id=?", aid, tid)
+    say(portal, "hâlâ bekliyorum", key, cust)
+    assert sent[-1][0] == "temsil@firma.test" and f"#{tid}" in sent[-1][1]
+
+
+def test_automatic_routing_notifies(monkeypatch):
+    c = client("ali")
+    _, aid = staff(c, "temsil", "temsil@firma.test")
+    c.put("/api/settings", json={"sla": dict(main.SLA_HOURS), "routes": {"iade": aid}})
+    sent = mailbox(monkeypatch)
+    fake(monkeypatch)
+    new(c)
+    assert [to for to, _, _ in sent] == ["temsil@firma.test"]
+
+
+# ---------- otomatik kapatma ----------
+def test_answered_tickets_close_after_the_configured_days(monkeypatch):
+    c = client("ali")
+    other = client("veli")
+    fake(monkeypatch)
+    old, recent, still_open = new(c, "eski")["id"], new(c, "yeni")["id"], new(c, "açık")["id"]
+    theirs = new(other, "başkası")["id"]
+    for who_, t in ((c, old), (c, recent), (other, theirs)):
+        who_.post(f"/api/tickets/{t}/resolve", json={"reply": "ok"})
+    db.run("UPDATE tickets SET resolved=resolved-? WHERE id IN (?,?)", 4 * 86400, old, theirs)
+    assert sla.close_stale() == 0  # varsayılan: kapalı
+    assert c.put("/api/settings", json={"sla": dict(main.SLA_HOURS), "autoclose_days": 3}).json()["autoclose_days"] == 3
+    emitted = []
+    monkeypatch.setattr(webhooks, "emit", lambda uid, event, tid: emitted.append((event, tid)))
+    assert sla.close_stale() == 1 and sla.close_stale() == 0
+    state = {t["id"]: t["status"] for t in c.get("/api/tickets").json()}
+    assert state == {old: "kapali", recent: "cozuldu", still_open: "acik"} and emitted == [("ticket.closed", old)]
+    assert other.get("/api/tickets").json()[0]["status"] == "cozuldu"
+    assert any(x["action"] == "ticket.autoclose" for x in c.get("/api/audit").json())
+    assert c.put("/api/settings", json={"sla": dict(main.SLA_HOURS), "autoclose_days": 91}).status_code == 422
+
+
+# ---------- etiketler ----------
+def test_tags_are_normalised_listed_and_filtered(monkeypatch):
+    c = client("ali")
+    a = team(c, "temsil")
+    fake(monkeypatch)
+    x, y = new(c, "birinci")["id"], new(c, "ikinci")["id"]
+    r = a.post(f"/api/tickets/{x}/tags", json={"tags": [" VIP ", "vip", "İade Sorunu"]})
+    assert r.status_code == 200 and r.json()["tags"] == ["vip", "iade sorunu"]
+    a.post(f"/api/tickets/{y}/tags", json={"tags": ["100%", "a_b"]})
+    assert c.get("/api/tags").json() == ["100%", "a_b", "iade sorunu", "vip"]
+    assert ids_of(c.get("/api/tickets", params={"tag": "vip"})) == [x]
+    assert ids_of(c.get("/api/tickets", params={"tag": "vi"})) == [] and ids_of(c.get("/api/tickets", params={"tag": "%"})) == []
+    for bad in (["a,b"], ["x" * 25], [f"t{i}" for i in range(11)]):
+        assert c.post(f"/api/tickets/{x}/tags", json={"tags": bad}).status_code == 422
+    other = client("veli")
+    assert other.post(f"/api/tickets/{x}/tags", json={"tags": []}).status_code == 404 and other.get("/api/tags").json() == []
+
+
+def test_tags_survive_merge_and_appear_in_report(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    x, y = new(c, "birinci")["id"], new(c, "ikinci")["id"]
+    c.post(f"/api/tickets/{x}/tags", json={"tags": ["=kötü", "vip"]})
+    c.post(f"/api/tickets/{y}/tags", json={"tags": ["vip", "kargo"]})
+    assert c.post(f"/api/tickets/{x}/merge", json={"into": y}).json()["tags"] == ["vip", "kargo", "=kötü"]
+    rows = list(csv.reader(c.get("/api/report.csv").content.decode("utf-8-sig").splitlines(), delimiter=";"))
+    assert rows[0][-1] == "Etiketler" and rows[1][-1] == "'=kötü, vip"

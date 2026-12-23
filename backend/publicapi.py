@@ -120,6 +120,7 @@ def _view(t):
     out = {k: t[k] for k in PUBLIC}
     out["missing"] = json.loads(t["missing"])
     out["assignee"] = t["assignee_name"]
+    out["tags"] = [x for x in t["tags"].split(",") if x]
     out["message"] = t["message"]
     return out
 

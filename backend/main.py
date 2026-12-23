@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -25,7 +25,7 @@ from pypdf import PdfReader
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
-from . import ai, core, customer, db, evalset, guard, inbox, mail, publicapi, rag, seed, shield, sla, sso, twofa, webhooks  # noqa: E402
+from . import ai, core, customer, db, evalset, guard, inbox, mail, notify, publicapi, rag, seed, shield, sla, sso, twofa, webhooks  # noqa: E402
 from .core import SLA_HOURS, OrderIn  # noqa: E402
 
 db.init()
@@ -425,7 +425,18 @@ def me(w: dict = Depends(who_raw)):
             "email": db.query("SELECT email FROM users WHERE id=?", w["id"])[0]["email"] or "",
             "sso": bool(db.query("SELECT 1 FROM sso_links WHERE user_id=?", w["id"])),
             "must_2fa": not w["strong"] and core.settings(org)["require_2fa"],
+            "notify": bool(db.query("SELECT notify FROM users WHERE id=?", w["id"])[0]["notify"]),
             "apikey": biz["apikey"] if w["role"] == "admin" else None}
+
+
+class NotifyIn(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/notify")
+def set_notify(body: NotifyIn, w: dict = Depends(who)):
+    db.run("UPDATE users SET notify=? WHERE id=?", int(body.enabled), w["id"])
+    return {"ok": True}
 
 
 @app.post("/api/apikey/rotate")
@@ -511,6 +522,7 @@ class SettingsIn(BaseModel):
     routes: dict[Literal["odeme", "iade", "kargo", "teknik", "hesap", "sikayet", "diger"], int | None] = {}
     balance: bool = False
     require_2fa: bool = False
+    autoclose_days: int = Field(0, ge=0, le=90)
 
 
 @app.get("/api/settings")
@@ -529,7 +541,8 @@ def settings_put(body: SettingsIn, w: dict = Depends(admin)):
             raise HTTPException(404, "Yönlendirmedeki kişi ekipte yok.")
     if body.require_2fa and not w["strong"]:
         raise HTTPException(409, "Önce kendi hesabında iki adımlı doğrulamayı aç, yoksa kendini kilitlersin.")
-    data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance, "require_2fa": body.require_2fa})
+    data = json.dumps({"sla": body.sla, "routes": routes, "balance": body.balance, "require_2fa": body.require_2fa,
+                       "autoclose_days": body.autoclose_days})
     db.run("INSERT INTO settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data", uid, data)
     for urgency, hours in body.sla.items():  # açık ticket'ların bitiş zamanı yeni süreye göre yeniden hesaplanır
         db.run("UPDATE tickets SET due=created+?, overdue_notified=NULL WHERE user_id=? AND status='acik' AND urgency=?", hours * 3600, uid, urgency)
@@ -563,7 +576,7 @@ def customer_export(email: str, w: dict = Depends(admin)):
     uid, email = w["org"], _email(email)
     chats = db.query("SELECT id, created FROM chats WHERE user_id=? AND email=?", uid, email)
     core.audit(uid, w["username"], "customer.export", _tag(email))
-    tickets = db.query(f"SELECT id, title, message, status, created, reply FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))",
+    tickets = db.query(f"SELECT id, title, message, status, created, reply, tags FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))",
                        uid, email, uid, email)
     for t in tickets:
         t["notes"] = db.query("SELECT author, text, ts FROM notes WHERE ticket_id=? AND user_id=? ORDER BY id", t["id"], uid)
@@ -597,8 +610,12 @@ def customer_delete(email: str, w: dict = Depends(admin)):
 
 
 # ---------- ticket'lar ----------
+def _tags(value):
+    return [x for x in value.split(",") if x]
+
+
 def _public(t):
-    return {**t, "sources": json.loads(t["sources"]), "missing": json.loads(t["missing"]), "needs_human": bool(t["needs_human"]),
+    return {**t, "tags": _tags(t["tags"]), "sources": json.loads(t["sources"]), "missing": json.loads(t["missing"]), "needs_human": bool(t["needs_human"]),
             "action": json.loads(t["action"]) if t["action"] else None}
 
 
@@ -608,7 +625,12 @@ def _own_chat(t, uid):
 
 
 TICKETS = ("SELECT t.*, (SELECT username FROM users WHERE id=t.assignee) AS assignee_name, "
-           "(SELECT sender FROM messages WHERE ticket_id=t.id ORDER BY ts DESC, id DESC LIMIT 1) AS last_from FROM tickets t")
+           "(SELECT sender FROM messages WHERE ticket_id=t.id ORDER BY ts DESC, id DESC LIMIT 1) AS last_from, "
+           "(SELECT MAX(ts) FROM messages WHERE ticket_id=t.id) AS last_ts FROM tickets t")
+# açıklar aciliyet + süreye göre; yanıtlanan/kapananlar en yeniden eskiye
+QUEUE = (" ORDER BY CASE WHEN t.status='acik' THEN 0 ELSE 1 END, "
+         "CASE WHEN t.status!='acik' THEN 0 WHEN t.urgency='kritik' THEN 0 WHEN t.urgency='yuksek' THEN 1 WHEN t.urgency='orta' THEN 2 ELSE 3 END, "
+         "CASE WHEN t.status='acik' THEN t.due ELSE -COALESCE(t.resolved, t.created) END, t.id")
 
 
 def _one(tid, uid):
@@ -633,10 +655,81 @@ def create_ticket(body: NewTicket, uid: int = Depends(user)):
     return _one(tid, uid)
 
 
+def _like(text):
+    return "%" + text.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+
 @app.get("/api/tickets")
-def list_tickets(uid: int = Depends(user)):
-    rows = [_public(t) for t in db.query(TICKETS + " WHERE t.user_id=?", uid)]
-    return sorted(rows, key=lambda t: (t["status"] != "acik", ORDER[t["urgency"]], t["due"]))
+def list_tickets(response: Response, status: Literal["acik", "cozuldu", "kapali"] | None = None,
+                 urgency: Literal["kritik", "yuksek", "orta", "dusuk"] | None = None,
+                 category: Literal["odeme", "iade", "kargo", "teknik", "hesap", "sikayet", "diger"] | None = None,
+                 mine: bool = False, q: str = Query("", max_length=100), email: str = Query("", max_length=200),
+                 tag: str = Query("", max_length=24), limit: int = Query(100, ge=1, le=500), w: dict = Depends(who)):
+    """Kuyruk: filtreler sunucuda uygulanır; toplam eşleşme X-Total-Count başlığındadır."""
+    where, args = ["t.user_id=?"], [w["org"]]
+    for column, value in (("status", status), ("urgency", urgency), ("category", category), ("email", email.strip().lower())):
+        if value:
+            where.append(f"t.{column}=?")
+            args.append(value)
+    if mine:
+        where.append("t.assignee=?")
+        args.append(w["id"])
+    if q.strip():
+        where.append("vfold(t.title || ' ' || t.message || ' ' || t.topic) LIKE ? ESCAPE '!'")
+        args.append(_like(db.fold(q.strip())))
+    if tag:
+        where.append("t.tags LIKE ? ESCAPE '!'")
+        args.append(_like(f",{tag},"))
+    cond = " WHERE " + " AND ".join(where)
+    response.headers["X-Total-Count"] = str(db.query("SELECT COUNT(*) AS n FROM tickets t" + cond, *args)[0]["n"])
+    return [_public(t) for t in db.query(TICKETS + cond + QUEUE + " LIMIT ?", *args, limit)]
+
+
+@app.get("/api/tickets/{tid}")
+def get_ticket(tid: int, uid: int = Depends(user)):
+    return _one(tid, uid)
+
+
+def _all_tags(uid):
+    rows = db.query("SELECT DISTINCT tags FROM tickets WHERE user_id=? AND tags!=''", uid)
+    return sorted({x for r in rows for x in _tags(r["tags"])})
+
+
+@app.get("/api/tags")
+def tag_list(uid: int = Depends(user)):
+    return _all_tags(uid)
+
+
+class TagsIn(BaseModel):
+    tags: list[str] = Field(max_length=10)
+
+
+def _lower(word):
+    """'VIP' → 'vip' kalsın; Türkçe harf içeren sözcükte I → ı ('IŞIK' → 'ışık')."""
+    word = word.replace("İ", "i")
+    return (word if word.isascii() else word.replace("I", "ı")).lower()
+
+
+def _clean_tags(tags):
+    out = []
+    for raw in tags:
+        tag = " ".join(_lower(w) for w in raw.split())
+        if len(tag) > 24 or "," in tag:
+            raise HTTPException(422, "Etiket en çok 24 karakter olabilir ve virgül içeremez.")
+        if tag and tag not in out:
+            out.append(tag)
+    return out
+
+
+def _join_tags(tags):
+    return "," + ",".join(tags) + "," if tags else ""  # baştaki/sondaki virgül: tam etiket eşleşmesi için
+
+
+@app.post("/api/tickets/{tid}/tags")
+def set_tags(tid: int, body: TagsIn, w: dict = Depends(who)):
+    _one(tid, w["org"])
+    db.run("UPDATE tickets SET tags=? WHERE id=? AND user_id=?", _join_tags(_clean_tags(body.tags)), tid, w["org"])
+    return _one(tid, w["org"])
 
 
 # ---------- hazır cevaplar ve CSV rapor ----------
@@ -677,12 +770,12 @@ def report_csv(days: int = 30, uid: int = Depends(user)):
     rows = db.query(TICKETS + " WHERE t.user_id=? AND t.created>? ORDER BY t.id", uid, now - max(1, min(days, 3650)) * 86400)
     out = io.StringIO()
     w = csv.writer(out, delimiter=";")  # Türkçe Excel ayırıcı olarak noktalı virgül bekler
-    w.writerow(["No", "Oluşturuldu (UTC)", "Başlık", "Kategori", "Aciliyet", "Duygu", "Durum", "Atanan", "Yanıt süresi (saat)", "SLA aşıldı", "Müşteri puanı"])
+    w.writerow(["No", "Oluşturuldu (UTC)", "Başlık", "Kategori", "Aciliyet", "Duygu", "Durum", "Atanan", "Yanıt süresi (saat)", "SLA aşıldı", "Müşteri puanı", "Etiketler"])
     for t in rows:
         done = t["resolved"]
         w.writerow([t["id"], time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["created"])), _cell(t["title"]), t["category"], t["urgency"], t["sentiment"],
                     "birleştirildi" if t["merged_into"] else {"acik": "açık", "cozuldu": "yanıtlandı", "kapali": "kapatıldı"}[t["status"]], _cell(t["assignee_name"]),
-                    round((done - t["created"]) / 3600, 1) if done else "", "evet" if (done or now) > t["due"] else "hayır", t["rating"] or ""])
+                    round((done - t["created"]) / 3600, 1) if done else "", "evet" if (done or now) > t["due"] else "hayır", t["rating"] or "", _cell(", ".join(_tags(t["tags"])))])
     return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": 'attachment; filename="ticket-raporu.csv"'})
 
@@ -711,6 +804,8 @@ def assign(tid: int, body: Assign, w: dict = Depends(who)):
         raise HTTPException(403, "Temsilci yalnızca kendi üstüne alabilir ya da kendi işini bırakabilir.")
     db.run("UPDATE tickets SET assignee=? WHERE id=?", target, tid)
     core.audit(uid, w["username"], "ticket.assign", f"#{tid} → {name or 'kimse'}")
+    if target not in (None, w["id"], t["assignee"]):
+        notify.assigned(uid, tid, target)
     return _one(tid, uid)
 
 
@@ -816,6 +911,7 @@ def merge(tid: int, body: Merge, w: dict = Depends(who)):
         t.run("INSERT INTO messages(user_id,ticket_id,sender,author,text,ts) VALUES(?,?,?,?,?,?)", uid, body.into, "customer", "",
               f"— #{tid} ile birleştirildi —\n{src['message']}"[:8000], src["created"])
         t.run("UPDATE files SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
+        t.run("UPDATE tickets SET tags=? WHERE id=? AND user_id=?", _join_tags(list(dict.fromkeys(dst["tags"] + src["tags"]))[:10]), body.into, uid)
         t.run("UPDATE notes SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
     core.audit(uid, w["username"], "ticket.merge", f"#{tid} → #{body.into}")
     return _one(body.into, uid)
@@ -1021,21 +1117,31 @@ def delete_doc(did: int, w: dict = Depends(admin)):
 # ---------- dashboard, rapor, asistan ----------
 @app.get("/api/stats")
 def stats(uid: int = Depends(user)):
+    """Panel 5 saniyede bir çağırır: satırlar değil, veritabanında toplanmış sayılar çekilir."""
     now = time.time()
-    rows = db.query("SELECT * FROM tickets WHERE user_id=?", uid)
-    open_ = [t for t in rows if t["status"] == "acik"]
-    r = [t["rating"] for t in rows if t["rating"]]
-    recent = Counter(t["topic"] for t in open_ if t["topic"] and t["created"] > now - 86400)
+    groups = db.query("""SELECT status, urgency, category, sentiment, needs_human, CASE WHEN due<? THEN 1 ELSE 0 END AS late,
+                         CASE WHEN merged_into IS NULL THEN 0 ELSE 1 END AS merged, COUNT(*) AS n, SUM(rating) AS score, COUNT(rating) AS rated
+                         FROM tickets WHERE user_id=? GROUP BY 1,2,3,4,5,6,7""", now, uid)
+    open_ = [g for g in groups if g["status"] == "acik"]
+
+    def by(field):
+        out = Counter()
+        for g in open_:
+            out[g[field]] += g["n"]
+        return out
+    rated = sum(g["rated"] for g in groups)
+    alarms = db.query("""SELECT topic, COUNT(*) AS n FROM tickets WHERE user_id=? AND status='acik' AND topic!='' AND created>?
+                         GROUP BY topic HAVING COUNT(*)>=3 ORDER BY n DESC, topic""", uid, now - 86400)
     return {
-        "open": len(open_),
-        "resolved": sum(t["status"] != "acik" and not t["merged_into"] for t in rows),
-        "overdue": sum(t["due"] < now for t in open_),
-        "needs_human": sum(t["needs_human"] for t in open_),
-        "urgency": Counter(t["urgency"] for t in open_),
-        "category": Counter(t["category"] for t in open_),
-        "sentiment": Counter(t["sentiment"] for t in open_),
-        "csat": {"avg": round(sum(r) / len(r), 2) if r else None, "count": len(r)},
-        "alarms": [{"topic": k, "count": n} for k, n in recent.most_common() if n >= 3],
+        "open": sum(g["n"] for g in open_),
+        "resolved": sum(g["n"] for g in groups if g["status"] != "acik" and not g["merged"]),
+        "overdue": sum(g["n"] for g in open_ if g["late"]),
+        "needs_human": sum(g["n"] for g in open_ if g["needs_human"]),
+        "urgency": by("urgency"),
+        "category": by("category"),
+        "sentiment": by("sentiment"),
+        "csat": {"avg": round(sum(g["score"] or 0 for g in groups) / rated, 2) if rated else None, "count": rated},
+        "alarms": [{"topic": r["topic"], "count": r["n"]} for r in alarms],
     }
 
 
@@ -1134,7 +1240,7 @@ class Question(BaseModel):
 @app.post("/api/ask")
 def ask(body: Question, uid: int = Depends(user)):
     now = time.time()
-    rows = [t for t in list_tickets(uid) if t["status"] == "acik"][:40]
+    rows = db.query(TICKETS + " WHERE t.user_id=? AND t.status='acik'" + QUEUE + " LIMIT 40", uid)
     lines = "\n".join(f"#{t['id']} {t['urgency']} | {t['category']} | {t['title']} | {t['summary']} | SLA: {(t['due'] - now) / 3600:.1f} saat" for t in rows)
     return {"text": ai.ask(body.question, f"AÇIK TICKET'LAR (öncelik sırasıyla):\n{lines or '(yok)'}")}
 

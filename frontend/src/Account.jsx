@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from './App'
+import { BrowserNotify } from './notify'
 
 export default function Account({ me, onError, onChanged }) {
   const [sso, setSso] = useState({ name: '', linked: me.sso, password: '' })
@@ -9,6 +10,11 @@ export default function Account({ me, onError, onChanged }) {
     try { location.href = (await api('/sso/link', { json: { password: sso.password } })).url } catch (x) { onError(x.message) }
   }
   const unlinkSso = async () => { try { await api('/sso/link', { method: 'DELETE' }); setSso({ ...sso, linked: false }) } catch (x) { onError(x.message) } }
+  const [mailNotify, setMailNotify] = useState(me.notify)
+  const toggleMail = async e => {
+    const on = e.target.checked
+    try { await api('/notify', { json: { enabled: on } }); setMailNotify(on); onChanged?.() } catch (x) { onError(x.message) }
+  }
   const [f, setF] = useState({ old: '', new: '', again: '', code: '' })
   const [msg, setMsg] = useState('')
   const [tf, setTf] = useState({ code: '', password: '' })
@@ -65,6 +71,13 @@ export default function Account({ me, onError, onChanged }) {
             </form>}
         </section>
       )}
+      <section className="card">
+        <h3>Bildirimler</h3>
+        <label className="row"><input type="checkbox" checked={mailNotify} onChange={toggleMail} /> Atama ve yeni müşteri yanıtında e-posta al</label>
+        {!me.mail && <p className="muted">Sunucuda SMTP ayarlı değil: e-posta gönderilmez.</p>}
+        {me.mail && !me.email && <p className="muted">E-posta almak için aşağıdan adresini ekle.</p>}
+        <BrowserNotify />
+      </section>
       <section className="card">
         <h3>E-posta</h3>
         <p className="muted">Şifreni unutursan sıfırlama linki bu adrese gelir (sunucuda e-posta ayarlı olmalı).</p>

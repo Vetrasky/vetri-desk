@@ -99,15 +99,27 @@ COLUMNS = (
     ("sessions", "sso", "INTEGER NOT NULL DEFAULT 0"), ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
-    ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "overdue_notified", "REAL"), ("tickets", "first_reply", "REAL"), ("tickets", "sla_met", "INTEGER"), ("tickets", "replied_by", "TEXT"), ("tickets", "merged_into", "INTEGER"), ("tickets", "rating", "INTEGER"),
+    ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "overdue_notified", "REAL"), ("tickets", "first_reply", "REAL"), ("tickets", "sla_met", "INTEGER"), ("tickets", "replied_by", "TEXT"), ("tickets", "tags", "TEXT NOT NULL DEFAULT ''"), ("users", "notify", "INTEGER NOT NULL DEFAULT 1"), ("tickets", "merged_into", "INTEGER"), ("tickets", "rating", "INTEGER"),
     ("tickets", "customer", "TEXT NOT NULL DEFAULT ''"), ("tickets", "email", "TEXT NOT NULL DEFAULT ''"),
 )
+
+
+# sütunlar eklendikten sonra kurulur (eski veritabanlarında sütun henüz yoktur)
+INDEXES = ("CREATE INDEX IF NOT EXISTS tickets_queue ON tickets(user_id, status, urgency, due)",
+           "CREATE INDEX IF NOT EXISTS tickets_email ON tickets(user_id, email)",
+           "CREATE INDEX IF NOT EXISTS tickets_created ON tickets(user_id, created)")
+
+
+def fold(s):
+    """Aramada büyük/küçük harf ve Türkçe I/İ/ı farkını yok sayar (SQL'de vfold)."""
+    return (s or "").replace("İ", "i").replace("I", "i").replace("ı", "i").lower()
 
 
 def connect():
     """Yalnızca SQLite (testler ve geçiş aracı için)."""
     con = sqlite3.connect(PATH, timeout=10)
     con.row_factory = sqlite3.Row
+    con.create_function("vfold", 1, fold, deterministic=True)
     return con
 
 
@@ -195,11 +207,15 @@ def init():
             t.con.execute(re.sub(r"\bBLOB\b", "BYTEA", re.sub(r"\bREAL\b", "DOUBLE PRECISION", SCHEMA.replace("INTEGER PRIMARY KEY", "BIGSERIAL PRIMARY KEY"))))
             for table, col, decl in COLUMNS:
                 t.con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {decl}")
+            t.con.execute("CREATE OR REPLACE FUNCTION vfold(s text) RETURNS text LANGUAGE sql IMMUTABLE AS "
+                          "$$ SELECT lower(translate(s, 'İIı', 'iii')) $$")
         else:
             t.con.executescript(SCHEMA)
             for table, col, decl in COLUMNS:
                 if col not in [r["name"] for r in t.con.execute(f"PRAGMA table_info({table})")]:
                     t.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        for sql in INDEXES:
+            t.con.execute(sql)
 
 
 def query(sql, *args):

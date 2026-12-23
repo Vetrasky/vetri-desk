@@ -6,7 +6,7 @@ const LBL = {
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
-  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', 'sso.link': 'Kurumsal hesap bağladı', 'sso.unlink': 'Kurumsal bağlantıyı kaldırdı', 'login.sso': 'Kurumsal girişle giriş yaptı', 'ticket.merge': 'Ticket birleştirdi', 'sla.overdue': 'SLA aşımı bildirildi', 'article.add': 'Yardım makalesi ekledi', 'article.edit': 'Yardım makalesini düzenledi', 'article.delete': 'Yardım makalesi sildi', 'key.create': 'API anahtarı oluşturdu', 'key.delete': 'API anahtarı sildi', 'webhook.create': 'Webhook ekledi', 'webhook.delete': 'Webhook sildi', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', 'sso.link': 'Kurumsal hesap bağladı', 'sso.unlink': 'Kurumsal bağlantıyı kaldırdı', 'login.sso': 'Kurumsal girişle giriş yaptı', 'ticket.merge': 'Ticket birleştirdi', 'sla.overdue': 'SLA aşımı bildirildi', 'ticket.autoclose': 'Bekleyen ticket otomatik kapandı', 'article.add': 'Yardım makalesi ekledi', 'article.edit': 'Yardım makalesini düzenledi', 'article.delete': 'Yardım makalesi sildi', 'key.create': 'API anahtarı oluşturdu', 'key.delete': 'API anahtarı sildi', 'webhook.create': 'Webhook ekledi', 'webhook.delete': 'Webhook sildi', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -65,7 +65,7 @@ function Settings({ onError }) {
     e.preventDefault(); setMsg('')
     try {
       const sla = Object.fromEntries(Object.entries(s.sla).map(([k, v]) => [k, Number(v)]))
-      setS(await api('/settings', { method: 'PUT', json: { sla, routes: s.routes, balance: s.balance, require_2fa: s.require_2fa } })); setMsg('Kaydedildi. Açık ticket\'ların süresi yeni değerlere göre güncellendi.')
+      setS(await api('/settings', { method: 'PUT', json: { sla, routes: s.routes, balance: s.balance, require_2fa: s.require_2fa, autoclose_days: s.autoclose_days } })); setMsg('Kaydedildi. Açık ticket\'ların süresi yeni değerlere göre güncellendi.')
     } catch (x) { onError(x.message) }
   }
   return (
@@ -88,6 +88,7 @@ function Settings({ onError }) {
           </label>
         ))}
         <label className="row"><input type="checkbox" checked={s.balance} onChange={e => setS({ ...s, balance: e.target.checked })} /> Yönlendirmesi olmayanları en az açık işi olan temsilciye ver</label>
+        <label className="row">Yanıtlanan ticket <input type="number" min={0} max={90} value={s.autoclose_days} onChange={e => setS({ ...s, autoclose_days: Number(e.target.value) })} aria-label="Otomatik kapatma günü" style={{ width: 80 }} /> gün sonra kapansın (0: kapalı)</label>
         <label className="row"><input type="checkbox" checked={!!s.require_2fa} onChange={e => setS({ ...s, require_2fa: e.target.checked })} /> Tüm ekip için iki adımlı doğrulamayı zorunlu kıl (önce kendi hesabında aç)</label>
         <button className="primary">Kaydet</button>
       </form>

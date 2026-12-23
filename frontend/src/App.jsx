@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Accuracy, Action, Orders, useCriticalAlert } from './Extras'
 import { Customer, Thread, Transcript } from './TicketChat'
 import Performance from './Performance'
+import Tags from './Tags'
+import useNotifications from './notify'
 import Admin from './Admin'
 import Account from './Account'
 import { Assign, Notes } from './Triage'
@@ -11,6 +13,8 @@ export const URG = { kritik: 'Kritik', yuksek: 'Yüksek', orta: 'Orta', dusuk: '
 export const CAT = { odeme: 'Ödeme', iade: 'İade', kargo: 'Kargo', teknik: 'Teknik', hesap: 'Hesap', sikayet: 'Şikâyet', diger: 'Diğer' }
 const SEN = { ofkeli: 'Öfkeli', uzgun: 'Üzgün', notr: 'Nötr', memnun: 'Memnun' }
 
+const PAGE = 100
+
 export async function api(path, { json, file, method } = {}) {
   const opt = { method: method || (json || file ? 'POST' : 'GET') }
   if (json) { opt.body = JSON.stringify(json); opt.headers = { 'Content-Type': 'application/json' } }
@@ -18,6 +22,7 @@ export async function api(path, { json, file, method } = {}) {
   const r = await fetch('/api' + path, opt)
   const data = await r.json().catch(() => ({}))
   if (!r.ok) throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : 'Girdiğin bilgileri kontrol et.'), { data })
+  if (r.headers.has('X-Total-Count')) data.total = Number(r.headers.get('X-Total-Count'))
   return data
 }
 
@@ -153,14 +158,16 @@ function Composer({ onCreated, onError }) {
   )
 }
 
-function Detail({ t, now, reload, onError, admin, me, tickets, onSelect }) {
+function Detail({ t, now, reload, onError, admin, me, onSelect }) {
   const [reply, setReply] = useState(t.reply || t.draft)
   const [byMail, setByMail] = useState(false)
   const [canned, setCanned] = useState([])
   const [hist, setHist] = useState([])
   const [into, setInto] = useState('')
   useEffect(() => { api(`/tickets/${t.id}/history`).then(setHist).catch(() => {}) }, [t.id])
-  const mergeTargets = tickets.filter(x => x.id !== t.id && x.status === 'acik' && (!t.email || x.email === t.email)).sort((x, y) => (y.email === t.email && !!t.email) - (x.email === t.email && !!t.email))
+  const [targets, setTargets] = useState([])
+  useEffect(() => { t.status === 'acik' && api('/tickets?status=acik&limit=100' + (t.email ? `&email=${encodeURIComponent(t.email)}` : '')).then(setTargets).catch(() => {}) }, [t.id, t.status, t.email])
+  const mergeTargets = targets.filter(x => x.id !== t.id)
   const merge = async () => { try { await api(`/tickets/${t.id}/merge`, { json: { into: Number(into) } }); onSelect(Number(into)); reload() } catch (x) { onError(x.message) } }
   useEffect(() => { t.status === 'acik' && api('/canned').then(setCanned).catch(() => {}) }, [t.status])
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
@@ -178,6 +185,7 @@ function Detail({ t, now, reload, onError, admin, me, tickets, onSelect }) {
       {t.status === 'acik' && t.missing.length > 0 && <p className="warn">Eksik bilgi: {t.missing.join(', ')}</p>}
       {t.rating && <p className="muted">Müşteri puanı: <b>{'★'.repeat(t.rating)}{'☆'.repeat(5 - t.rating)}</b></p>}
       <Assign t={t} me={me} reload={reload} onError={onError} />
+      <Tags t={t} reload={reload} onError={onError} />
       {t.chat_id && <Customer t={t} />}
       {hist.length > 0 && (
         <details className="history"><summary>Müşterinin diğer talepleri ({hist.length})</summary>
@@ -333,19 +341,32 @@ export default function App() {
   const [stats, setStats] = useState(null)
   const [sel, setSel] = useState(null)
   const [search, setSearch] = useState('')
-  const [flt, setFlt] = useState({ status: '', urgency: '', category: '', mine: false })
+  const [flt, setFlt] = useState({ status: '', urgency: '', category: '', tag: '', mine: false })
+  const [query, setQuery] = useState('')  // aramanın sunucuya giden hali (yazarken her tuşta istek atılmasın)
+  const [limit, setLimit] = useState(PAGE)
+  const [total, setTotal] = useState(0)
+  const [critical, setCritical] = useState([])
+  const [tags, setTags] = useState([])
+  const [extra, setExtra] = useState(null)  // listede olmayan seçili ticket
   const [error, setError] = useState(SSO_NOTICE === SSO_MSG.bagli ? SSO_NOTICE : '')
   const [now, setNow] = useState(Date.now())
   const [copied, setCopied] = useState(false)
   const origin = useOrigin()
 
   const check = useCallback(() => api('/me').then(setMe).catch(() => setMe(null)), [])
+  useEffect(() => { const id = setTimeout(() => setQuery(search.trim()), 250); return () => clearTimeout(id) }, [search])
+  useEffect(() => { setLimit(PAGE) }, [query, flt])
+  const latest = useRef(0)
   const reload = useCallback(async () => {
+    const params = new URLSearchParams({ limit })
+    Object.entries({ ...flt, q: query }).forEach(([k, v]) => v && params.set(k, v))
+    const turn = ++latest.current
     try {
-      const [t, s] = await Promise.all([api('/tickets'), api('/stats')])
-      setTickets(t); setStats(s); setNow(Date.now())
+      const [t, s, c, g] = await Promise.all([api('/tickets?' + params), api('/stats'), api('/tickets?status=acik&urgency=kritik&limit=500'), api('/tags')])
+      if (turn !== latest.current) return  // eski filtrenin geç gelen cevabı yenisini ezmesin
+      setTickets(t); setTotal(t.total ?? t.length); setStats(s); setCritical(c); setTags(g); setNow(Date.now())
     } catch (x) { setError(x.message) }
-  }, [])
+  }, [flt, query, limit])
   useEffect(() => { check() }, [check])
   useEffect(() => {
     if (!me || me.must_2fa) return
@@ -354,18 +375,21 @@ export default function App() {
     return () => clearInterval(id)
   }, [me, reload])
 
-  const [alert, clearAlert] = useCriticalAlert(tickets, !!stats)
+  const [alert, clearAlert] = useCriticalAlert(critical, !!stats)
+  useNotifications(me)
+  const listed = tickets.some(t => t.id === sel)
+  useEffect(() => {
+    if (!sel || listed) return setExtra(null)
+    api(`/tickets/${sel}`).then(setExtra).catch(() => setExtra(null))
+  }, [sel, listed, tickets])
   useEffect(() => { if (me?.must_2fa) setTab('account') }, [me])
 
   if (me === undefined) return null
   if (!me) return <Login onDone={check} />
 
   const admin = me.role === 'admin'
-  const s = search.toLocaleLowerCase('tr')
-  const shown = tickets.filter(t => (!s || `${t.title} ${t.message} ${t.topic}`.toLocaleLowerCase('tr').includes(s))
-    && (!flt.status || t.status === flt.status) && (!flt.urgency || t.urgency === flt.urgency)
-    && (!flt.category || t.category === flt.category) && (!flt.mine || t.assignee === me.id))
-  const current = tickets.find(t => t.id === sel)
+  const filtered = !!(query || flt.status || flt.urgency || flt.category || flt.tag || flt.mine)
+  const current = tickets.find(t => t.id === sel) || (extra?.id === sel ? extra : null)
   const logout = async () => { await api('/logout', { method: 'POST' }); setMe(null); setTickets([]); setStats(null); setSel(null); setTab('tickets') }
   const seed = async () => { try { await api('/seed', { method: 'POST' }); reload() } catch (x) { setError(x.message) } }
 
@@ -400,26 +424,34 @@ export default function App() {
               <select aria-label="Kategori" value={flt.category} onChange={e => setFlt({ ...flt, category: e.target.value })}>
                 <option value="">Tüm kategoriler</option>{Object.entries(CAT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
               </select>
+              {tags.length > 0 && (
+                <select aria-label="Etiket" value={flt.tag} onChange={e => setFlt({ ...flt, tag: e.target.value })}>
+                  <option value="">Tüm etiketler</option>{tags.map(g => <option key={g} value={g}>{g}</option>)}
+                </select>
+              )}
               <label className="row"><input type="checkbox" checked={flt.mine} onChange={e => setFlt({ ...flt, mine: e.target.checked })} /> Bana atananlar</label>
             </div>
-            {tickets.length > 0 && shown.length === 0 && <div className="empty">Bu filtreyle ticket yok.</div>}
-            {tickets.length === 0 && stats && <div className="empty">Henüz ticket yok.{admin && <><br /><button onClick={seed}>Örnek veriyle dene</button></>}</div>}
+            {tickets.length === 0 && stats && filtered && <div className="empty">Bu filtreyle ticket yok.</div>}
+            {tickets.length === 0 && stats && !filtered && <div className="empty">Henüz ticket yok.{admin && <><br /><button onClick={seed}>Örnek veriyle dene</button></>}</div>}
             <ul className="list">
-              {shown.map(t => {
+              {tickets.map(t => {
                 const [time, cls] = sla(t, now)
                 return (
                   <li key={t.id}>
                     <button className={`item u-${t.urgency}${t.id === sel ? ' on' : ''}${t.status !== 'acik' ? ' closed' : ''}`} onClick={() => setSel(t.id)}>
                       <b>{t.title}</b>
-                      <span>{t.last_from === 'customer' && t.status === 'acik' && <em className="new">Yeni yanıt · </em>}{t.chat_id && 'Sohbet · '}{t.assignee_name && `@${t.assignee_name} · `}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
+                      <span>{t.last_from === 'customer' && t.status === 'acik' && <em className="new">Yeni yanıt · </em>}{t.chat_id && 'Sohbet · '}{t.assignee_name && `@${t.assignee_name} · `}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em>{t.tags.map(g => <i key={g} className="tag">{g}</i>)}</span>
                     </button>
                   </li>
                 )
               })}
             </ul>
+            {total > tickets.length && (limit < 500
+              ? <button onClick={() => setLimit(l => Math.min(500, l + PAGE))}>Daha fazla göster ({tickets.length}/{total})</button>
+              : <p className="muted">İlk 500 kayıt gösteriliyor ({total} eşleşme). Aramayı ya da filtreyi daralt.</p>)}
           </section>
           {current
-            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} me={me} tickets={tickets} onSelect={setSel} />
+            ? <Detail key={current.id + current.status + current.draft} t={current} now={now} reload={reload} onError={setError} admin={admin} me={me} onSelect={setSel} />
             : <div className="detail empty">Detay için bir ticket seç.</div>}
         </main>
       )}

@@ -8,7 +8,7 @@ import time
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, db, rag, webhooks
+from . import ai, db, notify, rag, webhooks
 
 URG_TR = {"kritik": "Kritik", "yuksek": "Yüksek", "orta": "Orta", "dusuk": "Düşük"}
 SLA_HOURS = {"kritik": 1, "yuksek": 4, "orta": 24, "dusuk": 72}  # varsayılan; işletme Ayarlar'dan değiştirebilir
@@ -102,6 +102,7 @@ def followup(uid, tid, text):
         db.run("""UPDATE tickets SET status='acik', resolved=NULL, rating=NULL, reply=NULL, draft='', merged_into=NULL,
                   overdue_notified=NULL, due=? WHERE id=?""", time.time() + sla_hours(uid)[t["urgency"]] * 3600, t["id"])
     add_message(uid, t["id"], "customer", text)
+    notify.customer_replied(uid, t["id"])
     if t["chat_id"]:
         claim_files(uid, t["chat_id"], t["id"])
     return t["id"]
@@ -160,7 +161,7 @@ def settings(uid):
     rows = db.query("SELECT data FROM settings WHERE user_id=?", uid)
     saved = json.loads(rows[0]["data"]) if rows else {}
     return {"sla": {**SLA_HOURS, **saved.get("sla", {})}, "routes": saved.get("routes", {}), "balance": bool(saved.get("balance")),
-            "require_2fa": bool(saved.get("require_2fa"))}
+            "require_2fa": bool(saved.get("require_2fa")), "autoclose_days": int(saved.get("autoclose_days", 0))}
 
 
 def sla_hours(uid):
@@ -179,6 +180,7 @@ def route(uid, tid, category):
         target = rows[0]["id"] if rows else None
     if target is not None and db.run("UPDATE tickets SET assignee=? WHERE id=? AND assignee IS NULL", target, tid):
         audit(uid, "sistem", "ticket.auto_assign", f"#{tid}")
+        notify.assigned(uid, tid, target)
 
 
 def insert_ticket(fields):

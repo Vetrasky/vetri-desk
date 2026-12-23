@@ -217,3 +217,8 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 th { color: var(--muted); font-weight: 500; }
 .msg.bot { color: inherit; animation: none; }  /* ".bot" maskot kuralı sohbet balonlarına bulaşmasın */
+
+.tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tags .chip { display: inline-flex; gap: 6px; align-items: center; }
+.tags input { width: 130px; padding: 3px 10px; font-size: 13px; border-radius: 99px; }
+.item .tag { font-style: normal; margin-left: 6px; padding: 0 6px; border: 1px solid var(--line); border-radius: 99px; }
