@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Accuracy, Action, Orders, useCriticalAlert } from './Extras'
-import { Customer, Transcript } from './TicketChat'
+import { Customer, Thread, Transcript } from './TicketChat'
+import Performance from './Performance'
 import Admin from './Admin'
 import Account from './Account'
 import { Assign, Notes } from './Triage'
@@ -96,7 +97,7 @@ export function Bot({ size = 64 }) {
 }
 
 function sla(t, now) {
-  if (t.status !== 'acik') return [t.merged_into ? `#${t.merged_into} ile birleştirildi` : t.status === 'kapali' ? 'Kapatıldı' : 'Yanıtlandı', 'done']
+  if (t.status !== 'acik') return [t.merged_into ? (t.merged_into > 0 ? `#${t.merged_into} ile birleştirildi` : 'Birleştirildi') : t.status === 'kapali' ? 'Kapatıldı' : 'Yanıtlandı', 'done']
   const s = t.due - now / 1000, a = Math.abs(s)
   const txt = a >= 3600 ? `${Math.floor(a / 3600)} sa ${Math.floor(a % 3600 / 60)} dk` : `${Math.floor(a / 60)} dk`
   return s < 0 ? [`${txt} gecikti`, 'late'] : [`${txt} kaldı`, '']
@@ -159,7 +160,7 @@ function Detail({ t, now, reload, onError, admin, me, tickets, onSelect }) {
   const [hist, setHist] = useState([])
   const [into, setInto] = useState('')
   useEffect(() => { api(`/tickets/${t.id}/history`).then(setHist).catch(() => {}) }, [t.id])
-  const mergeTargets = tickets.filter(x => x.id !== t.id && x.status === 'acik').sort((x, y) => (y.email === t.email && !!t.email) - (x.email === t.email && !!t.email))
+  const mergeTargets = tickets.filter(x => x.id !== t.id && x.status === 'acik' && (!t.email || x.email === t.email)).sort((x, y) => (y.email === t.email && !!t.email) - (x.email === t.email && !!t.email))
   const merge = async () => { try { await api(`/tickets/${t.id}/merge`, { json: { into: Number(into) } }); onSelect(Number(into)); reload() } catch (x) { onError(x.message) } }
   useEffect(() => { t.status === 'acik' && api('/canned').then(setCanned).catch(() => {}) }, [t.status])
   const act = async (path, opt) => { try { await api(`/tickets/${t.id}${path}`, opt); reload() } catch (x) { onError(x.message) } }
@@ -185,6 +186,7 @@ function Detail({ t, now, reload, onError, admin, me, tickets, onSelect }) {
       )}
       <h3>Müşteri mesajı</h3>
       <pre>{t.message}</pre>
+      <Thread t={t} />
       {t.chat_id && <Transcript t={t} />}
       <h3>{t.status === 'acik' ? 'Cevap taslağı' : 'Gönderilen cevap'}</h3>
       {t.needs_human && t.status === 'acik' && <p className="warn">İnsan kontrolü gerekli: kurallarda yeterli dayanak yok veya güven düşük.</p>}
@@ -237,7 +239,7 @@ function Bars({ title, data, labels }) {
   )
 }
 
-function Dashboard({ stats, onError }) {
+function Dashboard({ stats, onError, admin }) {
   const [report, setReport] = useState('')
   const [busy, setBusy] = useState(false)
   const make = async () => {
@@ -261,6 +263,7 @@ function Dashboard({ stats, onError }) {
         <div className="row between"><h3>Haftalık rapor</h3><span className="row"><a className="btn" href="/api/report.csv?days=30" download>CSV indir (30 gün)</a><button onClick={make} disabled={busy}>{busy ? 'Yazılıyor…' : 'Rapor üret'}</button></span></div>
         {report && <pre>{report}</pre>}
       </div>
+      {admin && <Performance onError={onError} />}
       <Accuracy />
     </div>
   )
@@ -408,7 +411,7 @@ export default function App() {
                   <li key={t.id}>
                     <button className={`item u-${t.urgency}${t.id === sel ? ' on' : ''}${t.status !== 'acik' ? ' closed' : ''}`} onClick={() => setSel(t.id)}>
                       <b>{t.title}</b>
-                      <span>{t.chat_id && 'Sohbet · '}{t.assignee_name && `@${t.assignee_name} · `}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
+                      <span>{t.last_from === 'customer' && t.status === 'acik' && <em className="new">Yeni yanıt · </em>}{t.chat_id && 'Sohbet · '}{t.assignee_name && `@${t.assignee_name} · `}{URG[t.urgency]} · {CAT[t.category]} · <em className={cls}>{time}</em></span>
                     </button>
                   </li>
                 )
@@ -420,7 +423,7 @@ export default function App() {
             : <div className="detail empty">Detay için bir ticket seç.</div>}
         </main>
       )}
-      {tab === 'dash' && stats && <Dashboard stats={stats} onError={setError} />}
+      {tab === 'dash' && stats && <Dashboard stats={stats} onError={setError} admin={admin} />}
       {tab === 'docs' && <Docs onError={setError} />}
       {tab === 'orders' && <Orders onError={setError} me={me} />}
       {tab === 'admin' && <Admin me={me} onError={setError} />}

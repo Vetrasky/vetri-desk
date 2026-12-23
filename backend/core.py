@@ -77,9 +77,41 @@ def chat_msgs(chat_id):
     return db.query("SELECT role, text, created FROM chat_msgs WHERE chat_id=? ORDER BY id", chat_id)
 
 
+def add_message(uid, tid, sender, text, author="", ts=None):
+    db.run("INSERT INTO messages(user_id,ticket_id,sender,author,text,ts) VALUES(?,?,?,?,?,?)",
+           uid, tid, sender, author, text[:8000], ts or time.time())
+
+
+def claim_files(uid, chat_id, tid):
+    """Ticket açılmadan (ya da yanıtlandıktan sonra) sohbete eklenmiş dosyaları ticket'a bağlar."""
+    db.run("UPDATE files SET ticket_id=? WHERE user_id=? AND chat_id=? AND ticket_id IS NULL", tid, uid, chat_id)
+
+
+def followup(uid, tid, text):
+    """Müşterinin sonradan yazdığını yazışmaya ekler; yanıtlanmış ticket yeniden açılır (yeni SLA süresiyle).
+    Ticket birleştirilmişse mesaj hedefe gider."""
+    one = "SELECT id, status, urgency, merged_into, chat_id FROM tickets WHERE id=? AND user_id=?"
+    t, seen = db.query(one, tid, uid)[0], set()
+    while t["merged_into"] and t["id"] not in seen:
+        seen.add(t["id"])
+        target = db.query(one, t["merged_into"], uid)
+        if not target:
+            break
+        t = target[0]
+    if t["status"] != "acik":
+        db.run("""UPDATE tickets SET status='acik', resolved=NULL, rating=NULL, reply=NULL, draft='', merged_into=NULL,
+                  overdue_notified=NULL, due=? WHERE id=?""", time.time() + sla_hours(uid)[t["urgency"]] * 3600, t["id"])
+    add_message(uid, t["id"], "customer", text)
+    if t["chat_id"]:
+        claim_files(uid, t["chat_id"], t["id"])
+    return t["id"]
+
+
 def find_rules(uid, query):
     """BM25 bulamazsa (ör. 'param yatmadı' ↔ 'iade'), Groq'a eş anlamlı kelimeler yazdırıp tekrar arar."""
     pool = [c for d in db.query("SELECT * FROM docs WHERE user_id=?", uid) for c in rag.chunks(d["name"], d["content"])]
+    pool += [c for a in db.query("SELECT title, body FROM articles WHERE user_id=?", uid)  # yardım makaleleri de dayanaktır
+             for c in rag.chunks("Yardım: " + a["title"], a["title"] + "\n\n" + a["body"])]
     rules = rag.search(query, pool)
     if not rules and pool and len(query.strip()) >= 12:
         extra = ai.expand(query, [c["text"][:100] for c in pool])

@@ -9,7 +9,7 @@ from pathlib import Path
 URL = os.getenv("DATABASE_URL", "")
 IS_PG = URL.startswith(("postgres://", "postgresql://"))
 PATH = os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data.db"))
-ID_TABLES = {"users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"}  # id sütunlu tablolar
+ID_TABLES = {"users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks", "messages", "files", "articles"}  # id sütunlu tablolar
 INT64 = 2 ** 63 - 1
 
 if IS_PG:
@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS notes(
 CREATE INDEX IF NOT EXISTS notes_ticket ON notes(ticket_id);
 CREATE TABLE IF NOT EXISTS otps(
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, email TEXT NOT NULL, code TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, ticket_id INTEGER NOT NULL, sender TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS messages_ticket ON messages(ticket_id);
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, ticket_id INTEGER, chat_id INTEGER, name TEXT NOT NULL,
+  mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS files_ticket ON files(ticket_id);
+CREATE INDEX IF NOT EXISTS files_chat ON files(chat_id);
+CREATE TABLE IF NOT EXISTS articles(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox(
   msgid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS apikeys(
@@ -88,7 +99,7 @@ COLUMNS = (
     ("sessions", "sso", "INTEGER NOT NULL DEFAULT 0"), ("users", "email", "TEXT"), ("users", "org", "INTEGER"), ("users", "role", "TEXT NOT NULL DEFAULT 'admin'"),
     ("orders", "email", "TEXT NOT NULL DEFAULT ''"),
     ("tickets", "action", "TEXT"), ("tickets", "chat_id", "INTEGER"),
-    ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "overdue_notified", "REAL"), ("tickets", "merged_into", "INTEGER"), ("tickets", "rating", "INTEGER"),
+    ("tickets", "assignee", "INTEGER"), ("tickets", "missing", "TEXT NOT NULL DEFAULT '[]'"), ("tickets", "overdue_notified", "REAL"), ("tickets", "first_reply", "REAL"), ("tickets", "sla_met", "INTEGER"), ("tickets", "replied_by", "TEXT"), ("tickets", "merged_into", "INTEGER"), ("tickets", "rating", "INTEGER"),
     ("tickets", "customer", "TEXT NOT NULL DEFAULT ''"), ("tickets", "email", "TEXT NOT NULL DEFAULT ''"),
 )
 

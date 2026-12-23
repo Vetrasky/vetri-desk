@@ -5,15 +5,16 @@ import os
 import secrets
 import time
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
-from . import ai, core, db, guard, mail
+from . import ai, core, db, files, guard, mail
 
 router = APIRouter(prefix="/api")
 
 LOGIN_PER_IP, LOGIN_PER_ORDER, LOGIN_PER_EMAIL = 8, 10, 10    # 15 dakikada başarısız giriş denemesi
 CHAT_PER_IP, CHAT_PER_PORTAL = 40, 600   # saatte mesaj
+FILE_PER_IP, FILE_PER_PORTAL = 20, 200   # saatte dosya
 SESSION_DAYS = 7
 TOO_MANY = "Çok fazla mesaj gönderildi, biraz sonra tekrar dene."
 RISKY = ("iade", "onaylan", "hediye çeki", "tazminat", " tl")  # bilgi cevabı olmayan yanıtlarda söz verilmesin
@@ -161,6 +162,7 @@ def c_logout(portal: str, x_customer: str | None = Header(None)):
 class ChatIn(BaseModel):
     key: str | None = Field(None, max_length=64)
     message: str = Field(min_length=1, max_length=2000)
+    followup: bool = False  # yanıtlanmış talebe ekibe ek mesaj
 
 
 def _chat(owner, key, cust):
@@ -180,6 +182,13 @@ def _open_ticket(chat):
     return rows[0] if rows else None
 
 
+def _answered(chat):
+    """Yanıtlanmış ama kapatılmamış ticket'ı olan sohbet, ekibe yeniden yazabilir."""
+    return bool(chat["ticket_id"]) and bool(db.query(
+        "SELECT 1 FROM tickets WHERE id=? AND user_id=? AND chat_id=? AND status='cozuldu' AND merged_into IS NULL",
+        chat["ticket_id"], chat["user_id"], chat["id"]))
+
+
 def _rateable(chat):
     """Çözülmüş ve henüz puanlanmamış ticket'ı olan sohbet puan isteyebilir."""
     return bool(chat["ticket_id"]) and bool(db.query(
@@ -189,7 +198,7 @@ def _rateable(chat):
 
 def _reply(chat, state):
     return {"key": chat["key"], "state": state, "messages": core.chat_msgs(chat["id"]),
-            "rate": state == "bot" and _rateable(chat)}
+            "rate": state == "bot" and _rateable(chat), "followup": state == "bot" and _answered(chat)}
 
 
 class Rate(BaseModel):
@@ -223,6 +232,8 @@ def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, 
 
     cust = _customer(owner, x_customer)
     chat = _chat(owner, body.key, cust)
+    if body.followup and not (chat and (_open_ticket(chat) or _answered(chat))):
+        raise HTTPException(409, "Bu talep kapatıldı. Yeni mesajını normal şekilde yazabilirsin.")
     if not chat:
         cid = db.run("INSERT INTO chats(user_id,key,created) VALUES(?,?,?)", uid, secrets.token_urlsafe(16), time.time())
         chat = db.query("SELECT * FROM chats WHERE id=?", cid)[0]
@@ -231,12 +242,9 @@ def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, 
         chat = db.query("SELECT * FROM chats WHERE id=?", chat["id"])[0]
     core.say(chat["id"], "customer", text)
 
-    ticket = _open_ticket(chat)
-    if ticket:  # insan devrede: bot susar, mesaj ticket'a eklenir
-        db.run("UPDATE tickets SET message=substr(message||?,1,8000) WHERE id=?", f"\n\n— Müşteri ek mesaj: {text}", ticket["id"])
+    if body.followup or _open_ticket(chat):  # insan devrede: bot susar, mesaj ticket yazışmasına eklenir
+        core.followup(uid, chat["ticket_id"], text)
         return _reply(chat, "human")
-    if chat["ticket_id"]:
-        db.run("UPDATE chats SET ticket_id=NULL WHERE id=?", chat["id"])
 
     msgs = core.chat_msgs(chat["id"])
     customer_msgs = [m["text"] for m in msgs if m["role"] == "customer"]
@@ -261,6 +269,7 @@ def c_chat(portal: str, body: ChatIn, request: Request, tasks: BackgroundTasks, 
     message = "\n".join(customer_msgs[-8:])[-4000:]
     tid = core.open_ticket(uid, message, chat["email"], chat["id"], chat["customer"])
     db.run("UPDATE chats SET ticket_id=? WHERE id=?", tid, chat["id"])
+    core.claim_files(uid, chat["id"], tid)
     tasks.add_task(core.analyze_later, tid, message, uid, chat["email"])
     return _reply(chat, "human")
 
@@ -272,6 +281,33 @@ def c_chat_get(portal: str, key: str, x_customer: str | None = Header(None)):
     if not chat:
         raise HTTPException(404, "Sohbet bulunamadı.")
     return _reply(chat, "human" if _open_ticket(chat) else "bot")
+
+
+@router.post("/c/{portal}/chat/{key}/file")
+def c_file(portal: str, key: str, file: UploadFile, request: Request, x_customer: str | None = Header(None)):
+    owner = _owner(portal)
+    uid = owner["id"]
+    chat = _chat(owner, key, _customer(owner, x_customer))
+    if not chat:
+        raise HTTPException(404, "Sohbet bulunamadı.")
+    keys = [f"file:{uid}:{guard.ip(request)}", f"file:{uid}"]
+    for k, limit in zip(keys, (FILE_PER_IP, FILE_PER_PORTAL)):
+        guard.check(k, limit, 3600, "Çok fazla dosya gönderildi, biraz sonra tekrar dene.")
+    ticket, answered = _open_ticket(chat), _answered(chat)
+    for k in keys:
+        guard.hit(k)
+    tid = ticket["id"] if ticket else chat["ticket_id"] if answered else None
+    name = files.store(uid, file.file.read(files.MAX_FILE + 1), file.filename, chat["id"], tid)
+    core.say(chat["id"], "customer", f"📎 {name}")
+    if answered and not ticket:  # yanıttan sonra gelen dosya ekibin önüne düşsün
+        core.followup(uid, tid, f"📎 {name}")
+    return _reply(chat, "human" if tid else "bot")
+
+
+@router.get("/c/{portal}/articles")
+def c_articles(portal: str):
+    """Yardım merkezi: herkese açık makaleler."""
+    return db.query("SELECT id, title, body FROM articles WHERE user_id=? ORDER BY title, id", _owner(portal)["id"])
 
 
 # ---------- mağaza sipariş API'si ----------

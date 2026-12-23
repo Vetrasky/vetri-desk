@@ -25,6 +25,7 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 - **Kanallar ve entegrasyon:** destek e-postasından ticket (IMAP), cevabı müşteriye e-postayla gönderme, hazır cevaplar, ticket filtreleri, CSV rapor, API anahtarları + `/api/v1/tickets`, imzalı webhook (Slack/Zapier).
 - Ticket durumları: Açık → Yanıtlandı → Kapatıldı. SLA aşımında yöneticiye e-posta + webhook, aynı müşterinin talepleri ve ticket birleştirme.
 - Telefonda uygulama gibi kurulur (PWA), açık/koyu tema.
+- Müşteri–ekip yazışması, fotoğraf/PDF eki, performans raporu, yardım merkezi.
 - **Müşteri:** e-posta koduyla giriş (SMTP varsa), çözülen talebe 1-5 puan; Dashboard'da memnuniyet ortalaması.
 - Müşteri, sipariş no + e-postasıyla başka cihazdan girince önceki taleplerini "Taleplerim" listesinde görür.
 - Dashboard, haftalık rapor, 100 mesajlık doğruluk testi, sesle / ekran görüntüsüyle ticket, V.E.T.R.I. asistanı.
@@ -36,6 +37,7 @@ Destek mesajlarını önem sırasına koyar, işletme kurallarına bakarak cevap
 |---|---|
 | `backend/sso.py` | Kurumsal giriş (OIDC, PKCE) |
 | `backend/inbox.py` | IMAP gelen kutusu → ticket |
+| `backend/files.py` | Dosya ekleri: tür denetimi ve kotalar |
 | `backend/sla.py` | SLA aşımı izleyicisi (e-posta + webhook) |
 | `backend/webhooks.py` | İmzalı, SSRF korumalı giden webhook |
 | `backend/publicapi.py` | API anahtarları, `/api/v1/tickets`, webhook yönetimi |

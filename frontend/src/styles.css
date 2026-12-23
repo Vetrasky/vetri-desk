@@ -188,3 +188,32 @@ select { font: inherit; color: inherit; border-radius: 10px; border: 1px solid v
 .history button { display: block; text-align: left; padding: 4px 0; }
 
 .theme { padding: 6px 10px; line-height: 1; }
+
+/* yazışma, ekler, yardım merkezi, performans */
+:root { --s1: #3987e5; --s2: #d95926; }
+:root[data-theme="light"] { --s1: #2a78d6; --s2: #eb6834; }
+.thread p { white-space: pre-wrap; }
+.item em.new { color: var(--acc); font-weight: 600; }
+.files { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.files img { display: block; width: 96px; height: 96px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); }
+.files a.btn { text-decoration: none; overflow-wrap: anywhere; }
+.clip.off { opacity: .4; cursor: default; }
+.followup { align-self: center; }
+.help input { margin-top: 10px; }
+.help .answers { max-height: 32vh; overflow-y: auto; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.help .answers p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.perf .kpi { display: flex; flex-direction: column; gap: 2px; }
+.daily { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+.daily .s1 { background: var(--s1); } .daily .s2 { background: var(--s2); }
+.plot { display: flex; align-items: stretch; height: 140px; border-bottom: 1px solid var(--line); }
+.plot button { flex: 1; min-width: 0; display: flex; align-items: flex-end; justify-content: center; gap: 2px; padding: 0 1px; border: 0; border-radius: 4px 4px 0 0; background: none; }
+.plot button.on { background: var(--sel); }
+.plot button i { flex: 1; max-width: 12px; border-radius: 4px 4px 0 0; }
+.axis { font-size: 12px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+th { color: var(--muted); font-weight: 500; }
+.msg.bot { color: inherit; animation: none; }  /* ".bot" maskot kuralı sohbet balonlarına bulaşmasın */

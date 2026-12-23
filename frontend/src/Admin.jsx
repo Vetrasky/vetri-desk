@@ -6,7 +6,7 @@ const LBL = {
   'action.apply': 'Para işlemi uyguladı', 'order.add': 'Sipariş ekledi', 'order.import': 'CSV yükledi', 'order.sample': 'Örnek sipariş yükledi',
   'order.delete': 'Sipariş sildi', 'apikey.rotate': 'API anahtarını yeniledi', 'doc.add': 'Kural belgesi ekledi', 'doc.delete': 'Kural belgesi sildi',
   'team.add': 'Ekip üyesi ekledi', 'team.remove': 'Ekip üyesi sildi', 'customer.export': 'Müşteri verisini dışa aktardı', 'customer.delete': 'Müşteri verisini sildi',
-  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', 'sso.link': 'Kurumsal hesap bağladı', 'sso.unlink': 'Kurumsal bağlantıyı kaldırdı', 'login.sso': 'Kurumsal girişle giriş yaptı', 'ticket.merge': 'Ticket birleştirdi', 'sla.overdue': 'SLA aşımı bildirildi', 'key.create': 'API anahtarı oluşturdu', 'key.delete': 'API anahtarı sildi', 'webhook.create': 'Webhook ekledi', 'webhook.delete': 'Webhook sildi', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
+  'ticket.assign': 'Ticket atadı', 'password.change': 'Şifresini değiştirdi', 'password.reset': 'Şifre sıfırladı', 'password.forgot': 'Şifre sıfırlama linki istedi', 'email.set': 'E-postasını güncelledi', 'settings.update': 'Ayarları değiştirdi', 'ticket.auto_assign': 'Ticket otomatik atandı', 'sso.link': 'Kurumsal hesap bağladı', 'sso.unlink': 'Kurumsal bağlantıyı kaldırdı', 'login.sso': 'Kurumsal girişle giriş yaptı', 'ticket.merge': 'Ticket birleştirdi', 'sla.overdue': 'SLA aşımı bildirildi', 'article.add': 'Yardım makalesi ekledi', 'article.edit': 'Yardım makalesini düzenledi', 'article.delete': 'Yardım makalesi sildi', 'key.create': 'API anahtarı oluşturdu', 'key.delete': 'API anahtarı sildi', 'webhook.create': 'Webhook ekledi', 'webhook.delete': 'Webhook sildi', '2fa.enable': 'İki adımlı doğrulamayı açtı', '2fa.disable': 'İki adımlı doğrulamayı kapattı', '2fa.reset': 'İki adımlı doğrulamayı sıfırladı',
 }
 const ROLE = { admin: 'Yönetici', agent: 'Temsilci' }
 
@@ -208,6 +208,34 @@ function Customer({ onError }) {
   )
 }
 
+function Articles({ onError }) {
+  const blank = { id: null, title: '', body: '' }
+  const [items, setItems] = useState([])
+  const [f, setF] = useState(blank)
+  useEffect(() => { api('/articles').then(setItems).catch(x => onError(x.message)) }, [onError])
+  const save = async e => {
+    e.preventDefault()
+    try {
+      setItems(await api(f.id ? '/articles/' + f.id : '/articles', { json: { title: f.title, body: f.body }, ...(f.id && { method: 'PUT' }) }))
+      setF(blank)
+    } catch (x) { onError(x.message) }
+  }
+  const del = async id => { try { setItems(await api('/articles/' + id, { method: 'DELETE' })); setF(blank) } catch (x) { onError(x.message) } }
+  return (
+    <section className="card">
+      <h3>Yardım merkezi</h3>
+      <p className="muted">Müşteri ekranında herkese açık görünür; sohbet asistanı da bunlara dayanarak cevap verir.</p>
+      {items.map(a => <p key={a.id} className="row between"><b>{a.title}</b><span className="row"><button onClick={() => setF(a)}>Düzenle</button><button className="danger" onClick={() => confirm('Makale silinsin mi?') && del(a.id)}>Sil</button></span></p>)}
+      <form className="acctform" onSubmit={save}>
+        <input placeholder="Soru ya da başlık" value={f.title} maxLength={120} required onChange={e => setF({ ...f, title: e.target.value })} />
+        <textarea placeholder="Cevap" value={f.body} maxLength={8000} required rows={4} onChange={e => setF({ ...f, body: e.target.value })} />
+        <button className="primary">{f.id ? 'Kaydet' : 'Yayınla'}</button>
+        {f.id && <button type="button" className="link" onClick={() => setF(blank)}>Vazgeç</button>}
+      </form>
+    </section>
+  )
+}
+
 function Audit({ onError }) {
   const [rows, setRows] = useState([])
   const load = useCallback(() => api('/audit').then(setRows).catch(x => onError(x.message)), [onError])
@@ -231,6 +259,7 @@ export default function Admin({ me, onError }) {
       <Team me={me} onError={onError} />
       <Settings onError={onError} />
       <Canned onError={onError} />
+      <Articles onError={onError} />
       <Keys onError={onError} />
       <Hooks onError={onError} />
       <Customer onError={onError} />

@@ -19,6 +19,25 @@ async function call(path, { json, token } = {}) {
   return data
 }
 
+function Help({ portal }) {
+  const [items, setItems] = useState([])
+  const [q, setQ] = useState('')
+  useEffect(() => { call(`/c/${portal}/articles`).then(setItems).catch(() => {}) }, [portal])
+  if (!items.length) return null
+  const s = q.toLocaleLowerCase('tr')
+  const shown = items.filter(a => `${a.title} ${a.body}`.toLocaleLowerCase('tr').includes(s))
+  return (
+    <details className="acct help">
+      <summary>Sık sorulan sorular ({items.length})</summary>
+      <input type="search" value={q} onChange={e => setQ(e.target.value)} placeholder="Yardım içinde ara" aria-label="Yardım içinde ara" />
+      <div className="answers">
+        {shown.map(a => <details key={a.id}><summary>{a.title}</summary><p>{a.body}</p></details>)}
+        {!shown.length && <p className="muted">Sonuç yok; sorunu aşağıya yazabilirsin.</p>}
+      </div>
+    </details>
+  )
+}
+
 function Account({ portal, info, token, chats, current, onToken, onOpen, onLogout }) {
   const [f, setF] = useState({ order_no: '', email: '', code: '' })
   const [step, setStep] = useState('email')
@@ -113,6 +132,8 @@ export default function Portal({ token: portal }) {
   const [busy, setBusy] = useState(false)
   const [chats, setChats] = useState([])
   const [rate, setRate] = useState(false)
+  const [followup, setFollowup] = useState(false)  // yanıtlanmış talep: ekibe yazılabilir
+  const [replying, setReplying] = useState(false)  // bir sonraki mesaj bota değil ekibe gidecek
   const end = useRef(null)
 
   const loadInfo = useCallback(() => call(`/c/${portal}/me`, { token: cust }).then(d => {
@@ -123,7 +144,7 @@ export default function Portal({ token: portal }) {
 
   useEffect(() => {
     if (!key) return
-    const load = () => call(`/c/${portal}/chat/${key}`, { token: cust }).then(d => { setMsgs(d.messages); setState(d.state); setRate(!!d.rate) })
+    const load = () => call(`/c/${portal}/chat/${key}`, { token: cust }).then(d => { setMsgs(d.messages); setState(d.state); setRate(!!d.rate); setFollowup(!!d.followup) })
       .catch(x => { if (x.status === 404) { setKey(null); store.set(kk, null); setMsgs([]) } })
     load()
     const id = setInterval(load, 4000)
@@ -146,16 +167,32 @@ export default function Portal({ token: portal }) {
     setBusy(true); setErr(''); setText('')
     setMsgs(v => [...v, { role: 'customer', text: m, created: Date.now() / 1000 }])
     try {
-      const d = await call(`/c/${portal}/chat`, { json: { key, message: m }, token: cust })
-      setKey(d.key); store.set(kk, d.key); setMsgs(d.messages); setState(d.state); setRate(!!d.rate)
+      const d = await call(`/c/${portal}/chat`, { json: { key, message: m, followup: replying && followup }, token: cust })
+      setKey(d.key); store.set(kk, d.key); setMsgs(d.messages); setState(d.state); setRate(!!d.rate); setFollowup(!!d.followup); setReplying(false)
     } catch (x) { setErr(x.message); setText(m); setMsgs(v => v.slice(0, -1)) }
     setBusy(false)
   }
   const score = async n => {
     try { await call(`/c/${portal}/chat/${key}/rate`, { json: { score: n }, token: cust }); setRate(false) } catch (x) { setErr(x.message) }
   }
-  const open = k => { setMsgs([]); setState('bot'); setRate(false); setKey(k); store.set(kk, k) }
-  const fresh = () => { setKey(null); store.set(kk, null); setMsgs([]); setState('bot'); setRate(false) }
+  const upload = async e => {
+    const file = e.target.files[0]
+    e.target.value = ''
+    if (!file) return
+    setBusy(true); setErr('')
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      const r = await fetch(`/api/c/${portal}/chat/${key}/file`, { method: 'POST', body, headers: cust ? { 'X-Customer': cust } : {} })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail : 'Dosya yüklenemedi.')
+      setMsgs(d.messages); setState(d.state)
+    } catch (x) { setErr(x.message) }
+    setBusy(false)
+  }
+  const reset = () => { setMsgs([]); setState('bot'); setRate(false); setFollowup(false); setReplying(false) }
+  const open = k => { reset(); setKey(k); store.set(kk, k) }
+  const fresh = () => { reset(); setKey(null); store.set(kk, null) }
 
   if (fatal) return <div className="hub"><p className="err">{fatal}</p></div>
   if (!info) return null
@@ -168,6 +205,7 @@ export default function Portal({ token: portal }) {
         <ThemeToggle />
       </header>
       <Account portal={portal} info={info} token={cust} chats={chats} current={key} onOpen={open} onToken={setToken} onLogout={() => { setToken(null); fresh() }} />
+      {msgs.length === 0 && <Help portal={portal} />}
       <div className="msgs" aria-live="polite">
         {msgs.length === 0 && (
           <div className="hello">
@@ -185,11 +223,16 @@ export default function Portal({ token: portal }) {
           </div>
         )}
         {state === 'human' && <p className="banner">Talebin destek ekibinde. Cevap gelince burada görünecek; bu sohbeti sonra aynı cihazdan açabilirsin.</p>}
+        {followup && !replying && <button className="followup" onClick={() => setReplying(true)}>Sorun sürüyor: destek ekibine yanıt yaz</button>}
+        {followup && replying && <p className="banner">Sıradaki mesajın destek ekibine gidecek. <button className="link" onClick={() => setReplying(false)}>Vazgeç</button></p>}
         <div ref={end} />
       </div>
       {err && <p className="err">{err}</p>}
       <form className="compose" onSubmit={send}>
-        <input value={text} onChange={e => setText(e.target.value)} placeholder="Mesajını yaz" maxLength={2000} aria-label="Mesaj" />
+        <label className={'btn clip' + (!key || busy ? ' off' : '')} title={key ? 'Fotoğraf ya da PDF ekle (en çok 5 MB)' : 'Dosya eklemek için önce mesajını yaz'}>
+          📎<input type="file" accept="image/png,image/jpeg,image/webp,application/pdf" hidden disabled={!key || busy} onChange={upload} aria-label="Dosya ekle" />
+        </label>
+        <input value={text} onChange={e => setText(e.target.value)} placeholder={replying ? 'Destek ekibine yanıtın' : 'Mesajını yaz'} maxLength={2000} aria-label="Mesaj" />
         <button className="primary" disabled={busy || !text.trim()}>Gönder</button>
       </form>
     </div>

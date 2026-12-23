@@ -5,13 +5,15 @@ import re
 import csv
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from email.message import EmailMessage
 
 os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai, core, customer, db, evalset, mail, inbox, main, rag, shield, sla, sso, twofa, webhooks
+from backend import ai, core, customer, db, evalset, files, mail, inbox, main, rag, shield, sla, sso, twofa, webhooks
 
 REAL_EXPAND = ai.expand
 
@@ -26,10 +28,10 @@ def client(name):
 def clean(monkeypatch):
     shield.reset()
     monkeypatch.setattr(ai, "expand", lambda m, heads: "")
-    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks", "sso_states", "sso_links", "inbox"):
+    for t in ("users", "sessions", "docs", "tickets", "orders", "chats", "chat_msgs", "cust_sessions", "hits", "audit", "notes", "otps", "settings", "resets", "canned", "apikeys", "webhooks", "sso_states", "sso_links", "inbox", "messages", "files", "articles"):
         db.run(f"DELETE FROM {t}")
     if db.IS_PG:  # SQLite'taki gibi id'ler yeniden 1'den başlasın
-        for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks"):
+        for t in ("users", "docs", "tickets", "orders", "chats", "chat_msgs", "audit", "notes", "otps", "canned", "apikeys", "webhooks", "messages", "files", "articles"):
             db.run(f"ALTER SEQUENCE {t}_id_seq RESTART")
 
 
@@ -446,7 +448,7 @@ def test_human_mode_silences_bot_and_feeds_ticket(monkeypatch):
     r = say(tk, "acil lütfen", key=key).json()
     assert len(calls) == 1 and r["state"] == "human"
     assert [m["role"] for m in r["messages"]] == ["customer", "bot", "customer"]
-    assert "acil lütfen" in c.get("/api/tickets").json()[0]["message"]
+    assert ("customer", "acil lütfen") in thread(c, c.get("/api/tickets").json()[0]["id"])
 
 
 def test_agent_reply_reaches_chat_and_bot_resumes(monkeypatch):
@@ -2188,7 +2190,8 @@ def test_inbox_reply_with_ticket_tag_reopens_the_ticket(monkeypatch):
     c.post(f"/api/tickets/{tid}/resolve", json={"reply": "Kargoyu takibe aldık."})
     assert inbox.handle(mail_raw(subject=f"Re: ali: talebiniz hakkında [#{tid}]", body="Teşekkürler ama hâlâ gelmedi.\n> eski alıntı", msgid="<m2@x>"), uid) == tid
     t = c.get("/api/tickets").json()[0]
-    assert t["status"] == "acik" and "hâlâ gelmedi" in t["message"] and "eski alıntı" not in t["message"] and len(c.get("/api/tickets").json()) == 1
+    said = " ".join(x for _, x in thread(c, tid))
+    assert t["status"] == "acik" and "hâlâ gelmedi" in said and "eski alıntı" not in said and len(c.get("/api/tickets").json()) == 1
     stranger = inbox.handle(mail_raw(sender="baska@example.com", subject=f"[#{tid}] merhaba", msgid="<m3@x>"), uid)
     assert stranger != tid  # etiketi bilen başkası başka birinin ticket'ına yazamaz: yeni ticket açılır
 
@@ -2330,7 +2333,7 @@ def test_merge_moves_message_and_notes_and_closes_source(monkeypatch):
     a, b = new(c), new(c)
     c.post(f"/api/tickets/{a['id']}/notes", json={"text": "kargo firmasını aradım"})
     r = agent.post(f"/api/tickets/{a['id']}/merge", json={"into": b["id"]})
-    assert r.status_code == 200 and f"#{a['id']} ile birleştirildi" in r.json()["message"]
+    assert r.status_code == 200 and any(f"#{a['id']} ile birleştirildi" in x for _, x in thread(c, b["id"]))
     src = [t for t in c.get("/api/tickets").json() if t["id"] == a["id"]][0]
     assert src["status"] == "kapali" and src["merged_into"] == b["id"]
     assert [n["text"] for n in c.get(f"/api/tickets/{b['id']}/notes").json()] == ["kargo firmasını aradım"]
@@ -2376,3 +2379,319 @@ def test_merged_chat_ticket_cannot_be_rated_and_history_lists_same_customer(monk
     db.run("UPDATE tickets SET status='acik' WHERE id=?", chat_ticket["id"])
     c.post(f"/api/tickets/{chat_ticket['id']}/merge", json={"into": other["id"]})
     assert customer._rateable(chat) is False  # birleştirilen ticket "çözüldü" gibi puanlanamaz
+
+
+# ---------- ticket yazışması ----------
+def chat_ticket(monkeypatch, cust_email=True):
+    """Doğrulanmış müşterinin sohbetten açtığı ticket: (yönetici, portal, müşteri jetonu, sohbet anahtarı, ticket id)."""
+    c, portal = seeded()
+    cust = cust_login(portal).json()["token"] if cust_email else None
+    fake(monkeypatch)
+    bot(monkeypatch, kind="escalate", reply="Talebini destek ekibine ilettim.")
+    key = say(portal, "kulaklığım bozuk", cust=cust).json()["key"]
+    return c, portal, cust, key, c.get("/api/tickets").json()[0]["id"]
+
+
+def chat_get(portal, key, cust):
+    return TestClient(main.app).get(f"/api/c/{portal}/chat/{key}", headers={"X-Customer": cust} if cust else {}).json()
+
+
+def follow(portal, text, key, cust):
+    return TestClient(main.app).post(f"/api/c/{portal}/chat", json={"key": key, "message": text, "followup": True},
+                                     headers={"X-Customer": cust} if cust else {})
+
+
+def thread(c, tid):
+    return [(m["sender"], m["text"]) for m in c.get(f"/api/tickets/{tid}/thread").json()]
+
+
+def test_reply_and_customer_followup_form_a_thread(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    assert not chat_get(portal, key, cust)["followup"]
+    assert c.post(f"/api/tickets/{tid}/resolve", json={"reply": "Yeniden deneyin"}).status_code == 200
+    assert chat_get(portal, key, cust)["followup"]
+    db.run("UPDATE tickets SET due=1, overdue_notified=1 WHERE id=?", tid)
+    calls = bot(monkeypatch)
+    r = follow(portal, "Hâlâ bozuk", key, cust)
+    assert r.status_code == 200 and r.json()["state"] == "human" and not calls
+    t = c.get("/api/tickets").json()[0]
+    assert t["id"] == tid and t["status"] == "acik" and t["reply"] is None and t["draft"] == "" and t["last_from"] == "customer"
+    assert t["due"] > time.time() + 3600 and t["overdue_notified"] is None
+    assert thread(c, tid) == [("agent", "Yeniden deneyin"), ("customer", "Hâlâ bozuk")]
+    assert c.post(f"/api/tickets/{tid}/resolve", json={"reply": "Değiştiriyoruz"}).status_code == 200
+    assert thread(c, tid)[-1] == ("agent", "Değiştiriyoruz")
+    assert [m["role"] for m in chat_get(portal, key, cust)["messages"]][-3:] == ["agent", "customer", "agent"]
+
+
+def test_new_message_without_followup_still_goes_to_bot(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "tamam"})
+    calls = bot(monkeypatch, kind="smalltalk", reply="Rica ederim")
+    assert say(portal, "iade süresi?", key, cust).json()["state"] == "bot" and calls
+    assert c.get("/api/tickets").json()[0]["status"] == "cozuldu"
+
+
+def test_followup_is_refused_on_closed_ticket(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "tamam"})
+    c.post(f"/api/tickets/{tid}/close")
+    assert not chat_get(portal, key, cust)["followup"]
+    assert follow(portal, "yine ben", key, cust).status_code == 409
+    assert c.get("/api/tickets").json()[0]["status"] == "kapali"
+
+
+def test_followup_on_merged_ticket_reaches_the_target(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch, cust_email=False)
+    other = new(c, "aynı sorun")["id"]
+    assert c.post(f"/api/tickets/{tid}/merge", json={"into": other}).status_code == 200
+    assert chat_get(portal, key, cust)["state"] == "bot"
+    core.followup(c.get("/api/me").json()["id"], tid, "ek bilgi")
+    assert ("customer", "ek bilgi") in thread(c, other)
+    assert {t["id"]: t["status"] for t in c.get("/api/tickets").json()}[tid] == "kapali"
+
+
+def test_thread_is_private_to_the_business(monkeypatch):
+    c, _, _, _, tid = chat_ticket(monkeypatch)
+    assert client("veli").get(f"/api/tickets/{tid}/thread").status_code == 404
+    assert TestClient(main.app).get(f"/api/tickets/{tid}/thread").status_code == 401
+
+
+# ---------- dosya ekleri ----------
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+PDF = b"%PDF-1.4\n" + b"0" * 64
+
+
+def attach(portal, key, data=PNG, name="foto.png", cust=None, ctype="image/png"):
+    return TestClient(main.app).post(f"/api/c/{portal}/chat/{key}/file", files={"file": (name, data, ctype)},
+                                     headers={"X-Customer": cust} if cust else {})
+
+
+def test_customer_file_reaches_the_ticket_safely(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    r = attach(portal, key, cust=cust, name="../../x\r\ny.png")
+    assert r.status_code == 200, r.text
+    assert r.json()["messages"][-1]["text"].startswith("📎 ")
+    [f] = c.get(f"/api/tickets/{tid}/files").json()
+    assert f["mime"] == "image/png" and f["size"] == len(PNG) and "/" not in f["name"] and "\n" not in f["name"]
+    d = c.get(f"/api/files/{f['id']}")
+    assert d.content == PNG and d.headers["x-content-type-options"] == "nosniff" and "sandbox" in d.headers["content-security-policy"]
+    assert d.headers["content-type"] == "image/png" and d.headers["content-disposition"].startswith("inline")
+    assert client("veli").get(f"/api/files/{f['id']}").status_code == 404
+    assert TestClient(main.app).get(f"/api/files/{f['id']}").status_code == 401
+
+
+def test_pdf_is_downloaded_not_rendered(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    attach(portal, key, PDF, "fatura.pdf", cust, "application/pdf")
+    [f] = c.get(f"/api/tickets/{tid}/files").json()
+    assert c.get(f"/api/files/{f['id']}").headers["content-disposition"].startswith("attachment")
+
+
+@pytest.mark.parametrize("data", [b"<html><script>alert(1)</script>", b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"MZ\x90\x00"])
+def test_dangerous_file_types_are_rejected_whatever_the_name(monkeypatch, data):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    assert attach(portal, key, data, "foto.png", cust).status_code == 415
+    assert c.get(f"/api/tickets/{tid}/files").json() == []
+
+
+def test_file_limits(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    assert attach(portal, key, PNG + b"0" * (5 << 20), cust=cust).status_code == 413
+    for _ in range(10):
+        assert attach(portal, key, cust=cust).status_code == 200
+    assert attach(portal, key, cust=cust).status_code == 409
+
+
+def test_business_storage_quota(monkeypatch):
+    _, portal, cust, key, _ = chat_ticket(monkeypatch)
+    monkeypatch.setenv("FILES_MAX_MB", "0")
+    assert attach(portal, key, cust=cust).status_code == 409
+
+
+def test_upload_needs_the_owning_chat(monkeypatch):
+    _, portal, cust, key, _ = chat_ticket(monkeypatch)
+    assert attach(portal, "yok", cust=cust).status_code == 404
+    assert attach(portal, key).status_code == 404  # doğrulanmış sohbet oturumsuz açılamaz
+
+
+def test_file_sent_before_escalation_moves_to_the_new_ticket(monkeypatch):
+    c, portal = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch)
+    key = say(portal, "selam").json()["key"]
+    assert attach(portal, key).status_code == 200
+    bot(monkeypatch, kind="escalate", reply="ilettim")
+    say(portal, "fotoğraftaki sorun", key)
+    tid = c.get("/api/tickets").json()[0]["id"]
+    assert len(c.get(f"/api/tickets/{tid}/files").json()) == 1
+
+
+def test_delete_export_and_merge_cover_thread_and_files(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    attach(portal, key, cust=cust)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "bakıyoruz"})
+    follow(portal, "teşekkürler ama sürüyor", key, cust)
+    out = c.get("/api/customers/export", params={"email": "ayse@example.com"}).json()["tickets"][0]
+    assert len(out["thread"]) == 2 and out["files"][0]["name"] == "foto.png"
+    other = new(c, "başka")["id"]
+    db.run("UPDATE tickets SET email='ayse@example.com' WHERE id=?", other)
+    c.post(f"/api/tickets/{tid}/merge", json={"into": other})
+    assert len(c.get(f"/api/tickets/{other}/files").json()) == 1 and len(thread(c, other)) >= 3
+    assert c.delete(f"/api/tickets/{other}").status_code == 200
+    assert not db.query("SELECT 1 FROM messages WHERE ticket_id=?", other) and not db.query("SELECT 1 FROM files WHERE ticket_id=?", other)
+
+
+def test_customer_delete_removes_files_and_thread(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    attach(portal, key, cust=cust)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "bakıyoruz"})
+    assert c.delete("/api/customers", params={"email": "ayse@example.com"}).status_code == 200
+    assert not db.query("SELECT 1 FROM messages") and not db.query("SELECT 1 FROM files")
+
+
+def test_inbox_attachments_are_filtered_and_saved(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    m = EmailMessage()
+    m["From"], m["To"], m["Subject"], m["Message-ID"] = "ayse@example.com", "destek@firma.test", "Fatura", "<a1@x>"
+    m.set_content("Fatura ektedir")
+    m.add_attachment(PDF, maintype="application", subtype="pdf", filename="fatura.pdf")
+    m.add_attachment(b"<html></html>", maintype="text", subtype="html", filename="x.html")
+    tid = inbox.handle(m.as_bytes(), c.get("/api/me").json()["id"])
+    assert [f["name"] for f in c.get(f"/api/tickets/{tid}/files").json()] == ["fatura.pdf"]
+
+
+# ---------- performans raporu ----------
+def test_performance_report(monkeypatch):
+    c = client("ali")
+    a = team(c, "temsil")
+    fake(monkeypatch)
+    ok, late, merged = new(c, "birinci")["id"], new(c, "ikinci")["id"], new(c, "üçüncü")["id"]
+    db.run("UPDATE tickets SET created=created-7200 WHERE id=?", ok)
+    db.run("UPDATE tickets SET due=? WHERE id=?", time.time() - 10, late)
+    a.post(f"/api/tickets/{ok}/resolve", json={"reply": "tamam"})
+    c.post(f"/api/tickets/{merged}/merge", json={"into": late})
+    r = c.get("/api/performance", params={"days": 7, "tz": 180}).json()
+    assert r["created"] == 2 and r["answered"] == 1 and r["sla_rate"] == 50 and r["first_reply_hours"] == 2.0
+    assert len(r["series"]) == 7 and sum(d["created"] for d in r["series"]) == 2 and r["series"][-1]["answered"] == 1
+    [row] = [x for x in r["agents"] if x["name"] == "temsil"]
+    assert row["answered"] == 1 and row["sla_rate"] == 100 and row["first_reply_hours"] == 2.0
+    assert a.get("/api/performance").status_code == 403
+
+
+def test_performance_report_on_empty_account():
+    r = client("ali").get("/api/performance").json()
+    assert r["sla_rate"] is None and r["first_reply_hours"] is None and r["agents"] == [] and len(r["series"]) == 30
+
+
+def test_reopened_ticket_keeps_its_first_reply_time(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "bir"})
+    first = db.query("SELECT first_reply FROM tickets WHERE id=?", tid)[0]["first_reply"]
+    follow(portal, "olmadı", key, cust)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "iki"})
+    assert db.query("SELECT first_reply FROM tickets WHERE id=?", tid)[0]["first_reply"] == first
+
+
+# ---------- yardım merkezi ----------
+def test_help_articles_crud_and_public_view():
+    c = client("ali")
+    a = team(c, "temsil")
+    portal = c.get("/api/me").json()["portal"]
+    assert a.post("/api/articles", json={"title": "x", "body": "y"}).status_code == 403
+    r = c.post("/api/articles", json={"title": "Kargo süresi", "body": "Kargo iki günde çıkar."})
+    assert r.status_code == 200, r.text
+    aid = r.json()[0]["id"]
+    pub = TestClient(main.app)
+    assert pub.get(f"/api/c/{portal}/articles").json() == [{"id": aid, "title": "Kargo süresi", "body": "Kargo iki günde çıkar."}]
+    other = client("veli")
+    assert pub.get(f"/api/c/{other.get('/api/me').json()['portal']}/articles").json() == []
+    assert other.delete(f"/api/articles/{aid}").status_code == 404
+    assert c.put(f"/api/articles/{aid}", json={"title": "Kargo", "body": "Üç gün."}).json()[0]["body"] == "Üç gün."
+    assert c.post("/api/articles", json={"title": " ", "body": "y"}).status_code == 422
+    assert c.delete(f"/api/articles/{aid}").json() == []
+    assert pub.get("/api/c/yok/articles").status_code == 404
+
+
+def test_bot_answers_from_help_articles(monkeypatch):
+    c = client("ali")
+    c.post("/api/articles", json={"title": "Kargo süresi", "body": "Kargo iki günde çıkar."})
+    calls = bot(monkeypatch)
+    say(c.get("/api/me").json()["portal"], "kargo süresi nedir")
+    assert any("iki günde" in r["text"] for r in calls[0]["rules"])
+
+
+# ---------- inceleme bulguları ----------
+def test_tickets_of_different_customers_cannot_be_merged(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    a, b, anon = new(c, "birinci")["id"], new(c, "ikinci")["id"], new(c, "kimliksiz")["id"]
+    db.run("UPDATE tickets SET email='a@x.com' WHERE id=?", a)
+    db.run("UPDATE tickets SET email='b@x.com' WHERE id=?", b)
+    assert c.post(f"/api/tickets/{a}/merge", json={"into": b}).status_code == 409
+    assert c.post(f"/api/tickets/{a}/merge", json={"into": anon}).status_code == 409
+    assert c.post(f"/api/tickets/{anon}/merge", json={"into": b}).status_code == 200
+
+
+def test_unattached_files_expire_and_cannot_fill_the_quota(monkeypatch):
+    c, portal = seeded()
+    fake(monkeypatch)
+    bot(monkeypatch, kind="smalltalk", reply="Merhaba")
+    key = say(portal, "selam").json()["key"]
+    monkeypatch.setattr(files, "LOOSE_MAX", len(PNG))
+    assert attach(portal, key).status_code == 200
+    assert attach(portal, key).status_code == 409
+    db.run("UPDATE files SET ts=ts-90000")
+    assert attach(portal, key).status_code == 200
+    assert db.query("SELECT COUNT(*) AS n FROM files")[0]["n"] == 1
+
+
+def test_malformed_attachment_header_does_not_duplicate_tickets(monkeypatch):
+    c = client("ali")
+    fake(monkeypatch)
+    raw = (b"From: ayse@example.com\r\nTo: d@firma.test\r\nSubject: Sorun\r\nMessage-ID: <bad@x>\r\nMIME-Version: 1.0\r\n"
+           b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nkargom gelmedi\r\n"
+           b"--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*0*\r\n\r\n%PDF-1\r\n--B--\r\n")
+    uid = c.get("/api/me").json()["id"]
+    for _ in range(3):
+        inbox.handle(raw, uid)
+    assert len(c.get("/api/tickets").json()) == 1
+
+
+def test_file_after_the_answer_reaches_staff_and_reopens(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "bakıyoruz"})
+    r = attach(portal, key, cust=cust)
+    assert r.status_code == 200 and r.json()["state"] == "human"
+    assert c.get("/api/tickets").json()[0]["status"] == "acik" and len(c.get(f"/api/tickets/{tid}/files").json()) == 1
+    assert thread(c, tid)[-1] == ("customer", "📎 foto.png")
+
+
+@pytest.mark.parametrize("who", ["ticket", "customer"])
+def test_deleting_a_merge_target_leaves_no_dangling_pointer(monkeypatch, who):
+    c = client("ali")
+    fake(monkeypatch)
+    a, b = new(c, "birinci")["id"], new(c, "ikinci")["id"]
+    db.run("UPDATE tickets SET email='b@x.com' WHERE id=?", b)
+    c.post(f"/api/tickets/{a}/merge", json={"into": b})
+    r = c.delete(f"/api/tickets/{b}") if who == "ticket" else c.delete("/api/customers", params={"email": "b@x.com"})
+    assert r.status_code == 200
+    assert db.query("SELECT merged_into FROM tickets WHERE id=?", a)[0]["merged_into"] == -1
+    assert c.get("/api/stats").json()["resolved"] == 0
+
+
+def test_parallel_uploads_respect_the_per_chat_limit(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    with ThreadPoolExecutor(12) as pool:
+        codes = list(pool.map(lambda _: attach(portal, key, cust=cust).status_code, range(18)))
+    assert codes.count(200) <= 10 and db.query("SELECT COUNT(*) AS n FROM files")[0]["n"] <= 10
+
+
+def test_open_work_is_counted_for_the_current_assignee(monkeypatch):
+    c, portal, cust, key, tid = chat_ticket(monkeypatch)
+    a = team(c, "temsil")
+    c.post(f"/api/tickets/{tid}/resolve", json={"reply": "bir"})
+    follow(portal, "olmadı", key, cust)
+    c.post(f"/api/tickets/{tid}/assign", json={"user_id": a.get("/api/me").json()["id"]})
+    rows = {x["name"]: x for x in c.get("/api/performance").json()["agents"]}
+    assert rows["temsil"]["open"] == 1 and rows["ali"]["open"] == 0 and rows["ali"]["answered"] == 1

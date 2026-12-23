@@ -12,7 +12,8 @@ from . import guard
 
 RPM = int(os.getenv("SHIELD_RPM", "1200"))         # IP başına dakikada API isteği
 BAN_FAILS, BAN_WINDOW, BAN_SECONDS = 40, 600, 900  # 10 dakikada 40 başarısız giriş denemesi: 15 dakika yasak
-JSON_LIMIT, UPLOAD_LIMIT = 1 << 20, 16 << 20
+JSON_LIMIT, UPLOAD_LIMIT, FILE_LIMIT = 1 << 20, 16 << 20, 6 << 20
+FILE_UP = re.compile(r"^/api/c/[^/]+/chat/[^/]+/file$")  # müşteri dosya eki
 UPLOADS = ("/api/docs", "/api/orders/import", "/api/transcribe", "/api/image")
 AUTH = re.compile(r"^/api/(login|register|forgot|reset|c/[^/]+/(login|otp|otp/verify))$")
 
@@ -48,7 +49,7 @@ class Shield:
             if len(q) >= RPM:
                 return await self._reject(send, 429, "Çok fazla istek. Biraz yavaşla.", 30)
             q.append(now)
-        limit = UPLOAD_LIMIT if path in UPLOADS else JSON_LIMIT
+        limit = UPLOAD_LIMIT if path in UPLOADS else FILE_LIMIT if FILE_UP.match(path) else JSON_LIMIT
         length = dict(scope["headers"]).get(b"content-length", b"")
         if length.isdigit() and int(length) > limit:
             return await self._reject(send, 413, "İstek çok büyük.")

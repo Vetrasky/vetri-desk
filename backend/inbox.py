@@ -12,7 +12,9 @@ from email import policy
 from email.utils import parseaddr
 from html.parser import HTMLParser
 
-from . import core, db
+from fastapi import HTTPException
+
+from . import core, db, files
 
 log = logging.getLogger("vetri.inbox")
 ADDRESS = re.compile(r"^[^@\s<>\"']{1,64}@[^@\s<>\"']{1,190}\.[^@\s<>\"']{2,}$")
@@ -82,6 +84,26 @@ def handle(raw, uid):
         raise
 
 
+def _attachments(msg, uid, tid):
+    """Uygun ekleri (tür ve boyut denetimiyle) ticket'a kaydeder; imza görselleri gibi satır içi parçalar atlanır."""
+    saved = 0
+    try:  # bozuk başlık ticket açıldıktan sonra hata verirse e-posta yeniden işlenip ticket çoğalmasın
+        for part in msg.iter_attachments():
+            if saved == 5:
+                break
+            try:
+                if part.get_content_disposition() != "attachment":
+                    continue
+                files.store(uid, part.get_payload(decode=True) or b"", part.get_filename() or "ek", ticket_id=tid)
+                saved += 1
+            except HTTPException:
+                continue
+            except Exception:  # noqa: BLE001
+                log.exception("ek okunamadı (ticket #%s)", tid)
+    except Exception:  # noqa: BLE001
+        log.exception("ekler okunamadı (ticket #%s)", tid)
+
+
 def _ticket(msg, uid):
     sender = parseaddr(str(msg.get("From") or ""))[1].lower()
     if not ADDRESS.match(sender) or automated(msg, sender):
@@ -95,11 +117,12 @@ def _ticket(msg, uid):
     if ref:
         t = db.query("SELECT id FROM tickets WHERE id=? AND user_id=? AND email=?", int(ref.group(1)), uid, sender)
         if t:
-            db.run("UPDATE tickets SET message=substr(message||?,1,8000), status='acik', resolved=NULL, rating=NULL WHERE id=?",
-                   "\n\n— müşteriden yeni e-posta —\n" + (body or subject), t[0]["id"])
-            core.audit(uid, "e-posta", "inbox.reply", f"#{t[0]['id']}")
-            return t[0]["id"]
+            tid = core.followup(uid, t[0]["id"], body or subject)
+            _attachments(msg, uid, tid)
+            core.audit(uid, "e-posta", "inbox.reply", f"#{tid}")
+            return tid
     tid = core.open_ticket(uid, text, sender)
+    _attachments(msg, uid, tid)
     core.analyze_later(tid, text, uid, "")  # gönderen başlığı sahte olabilir: siparişleri analize katılmaz
     core.audit(uid, "e-posta", "inbox.ticket", f"#{tid}")
     return tid

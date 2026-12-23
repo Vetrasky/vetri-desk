@@ -138,7 +138,8 @@ def v1_get(tid: int, uid: int = Depends(key_org("read"))):
     rows = db.query(Q + " AND t.id=?", uid, tid)
     if not rows:
         raise HTTPException(404, "Ticket bulunamadı.")
-    return _view(rows[0])
+    thread = db.query("SELECT sender, author, text, ts FROM messages WHERE ticket_id=? AND user_id=? ORDER BY ts, id", tid, uid)
+    return {**_view(rows[0]), "thread": thread}
 
 
 @v1.post("/tickets", status_code=201)

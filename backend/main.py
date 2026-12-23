@@ -12,13 +12,14 @@ import time
 from collections import Counter
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pypdf import PdfReader
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,7 +46,7 @@ async def security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
-    response.headers["Content-Security-Policy"] = CSP
+    response.headers.setdefault("Content-Security-Policy", CSP)  # dosya indirme kendi (daha sıkı) kuralını koyar
     if request.url.scheme == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if request.url.path.startswith("/api/"):
@@ -566,6 +567,8 @@ def customer_export(email: str, w: dict = Depends(admin)):
                        uid, email, uid, email)
     for t in tickets:
         t["notes"] = db.query("SELECT author, text, ts FROM notes WHERE ticket_id=? AND user_id=? ORDER BY id", t["id"], uid)
+        t["thread"] = _thread(t["id"], uid)
+        t["files"] = _files(t["id"], uid)
     return {"email": email,
             "orders": db.query("SELECT no, customer, product, status, amount, refunded, voucher FROM orders WHERE user_id=? AND email=?", uid, email),
             "tickets": tickets,
@@ -579,6 +582,9 @@ def customer_delete(email: str, w: dict = Depends(admin)):
     tix = f"SELECT id FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))"
     with db.tx() as t:  # sıra önemli: ticket ve mesajlar, bağlı oldukları sohbetler silinmeden önce bulunur
         t.run(f"DELETE FROM notes WHERE user_id=? AND ticket_id IN ({tix})", uid, uid, email, uid, email)
+        t.run(f"UPDATE tickets SET merged_into=-1 WHERE user_id=? AND merged_into IN ({tix})", uid, uid, email, uid, email)
+        t.run(f"DELETE FROM messages WHERE user_id=? AND ticket_id IN ({tix})", uid, uid, email, uid, email)
+        t.run(f"DELETE FROM files WHERE user_id=? AND (ticket_id IN ({tix}) OR chat_id IN ({CHATS_OF}))", uid, uid, email, uid, email, uid, email)
         tickets = t.run(f"DELETE FROM tickets WHERE user_id=? AND (email=? OR chat_id IN ({CHATS_OF}))", uid, email, uid, email)
         messages = t.run(f"DELETE FROM chat_msgs WHERE chat_id IN ({CHATS_OF})", uid, email)
         chats = t.run("DELETE FROM chats WHERE user_id=? AND email=?", uid, email)
@@ -601,7 +607,8 @@ def _own_chat(t, uid):
     return bool(t["chat_id"]) and bool(db.query("SELECT 1 FROM chats WHERE id=? AND user_id=?", t["chat_id"], uid))
 
 
-TICKETS = "SELECT t.*, (SELECT username FROM users WHERE id=t.assignee) AS assignee_name FROM tickets t"
+TICKETS = ("SELECT t.*, (SELECT username FROM users WHERE id=t.assignee) AS assignee_name, "
+           "(SELECT sender FROM messages WHERE ticket_id=t.id ORDER BY ts DESC, id DESC LIMIT 1) AS last_from FROM tickets t")
 
 
 def _one(tid, uid):
@@ -724,6 +731,38 @@ def add_note(tid: int, body: NoteIn, w: dict = Depends(who)):
     return notes(tid, w["org"])
 
 
+def _thread(tid, uid):
+    return db.query("SELECT sender, author, text, ts FROM messages WHERE ticket_id=? AND user_id=? ORDER BY ts, id", tid, uid)
+
+
+def _files(tid, uid):
+    return db.query("SELECT id, name, mime, size, ts FROM files WHERE ticket_id=? AND user_id=? ORDER BY id", tid, uid)
+
+
+@app.get("/api/tickets/{tid}/thread")
+def ticket_thread(tid: int, uid: int = Depends(user)):
+    _one(tid, uid)
+    return _thread(tid, uid)
+
+
+@app.get("/api/tickets/{tid}/files")
+def ticket_files(tid: int, uid: int = Depends(user)):
+    _one(tid, uid)
+    return _files(tid, uid)
+
+
+@app.get("/api/files/{fid}")
+def download(fid: int, uid: int = Depends(user)):
+    rows = db.query("SELECT name, mime, data FROM files WHERE id=? AND user_id=?", fid, uid)
+    if not rows:
+        raise HTTPException(404, "Dosya bulunamadı.")
+    f = rows[0]
+    how = "inline" if f["mime"].startswith("image/") else "attachment"
+    return Response(bytes(f["data"]), media_type=f["mime"], headers={
+        "Content-Disposition": f"{how}; filename*=UTF-8''{quote(f['name'])}",
+        "Content-Security-Policy": "default-src 'none'; sandbox", "Cache-Control": "private, no-store"})
+
+
 class Resolve(BaseModel):
     reply: str = Field(min_length=1, max_length=8000)
     email: bool = False  # cevap müşterinin e-postasına da gitsin
@@ -735,9 +774,17 @@ def resolve(tid: int, body: Resolve, tasks: BackgroundTasks, w: dict = Depends(w
     t = _one(tid, uid)
     if body.email and not (t["email"] and mail.enabled()):
         raise HTTPException(409, "E-posta gönderilemiyor: ticket'ta müşteri e-postası yok ya da sunucuda SMTP ayarlı değil.")
-    db.run("UPDATE tickets SET status='cozuldu', reply=?, resolved=? WHERE id=?", body.reply, time.time(), tid)
+    now = time.time()
+    db.run("""UPDATE tickets SET status='cozuldu', reply=?, resolved=?, first_reply=COALESCE(first_reply,?),
+              sla_met=COALESCE(sla_met, CASE WHEN ?<=due THEN 1 ELSE 0 END), replied_by=COALESCE(replied_by,?) WHERE id=?""",
+           body.reply, now, now, now, w["username"], tid)
+    core.add_message(uid, tid, "agent", body.reply, w["username"], now)
     if _own_chat(t, uid):
         core.say(t["chat_id"], "agent", body.reply)  # müşteri cevabı sohbetinde görür
+    if t["email"]:  # birleştirilen aynı müşterinin diğer sohbetleri de cevabı görür (başkasınınki görmez)
+        for r in db.query("""SELECT DISTINCT s.chat_id FROM tickets s JOIN chats c ON c.id=s.chat_id AND c.user_id=s.user_id
+                             WHERE s.user_id=? AND s.merged_into=? AND s.email=? AND s.chat_id!=?""", uid, tid, t["email"], t["chat_id"] or 0):
+            core.say(r["chat_id"], "agent", body.reply)
     if body.email:
         biz = db.query("SELECT username FROM users WHERE id=?", uid)[0]["username"]
         tasks.add_task(mail.send, t["email"], f"{biz}: talebiniz hakkında [#{tid}]", body.reply)
@@ -759,11 +806,16 @@ def merge(tid: int, body: Merge, w: dict = Depends(who)):
     src, dst = _one(tid, uid), _one(body.into, uid)
     if src["status"] != "acik" or dst["status"] != "acik":
         raise HTTPException(409, "Yalnızca açık ticket'lar birleştirilebilir.")
+    if src["email"] and src["email"] != dst["email"]:  # bir müşterinin mesaj ve dosyaları başkasının ticket'ına geçmesin
+        raise HTTPException(409, "Farklı müşterilerin ticket'ları birleştirilemez.")
     with db.tx(immediate=True) as t:
         if not t.run("UPDATE tickets SET status='kapali', merged_into=?, reply=?, resolved=? WHERE id=? AND user_id=? AND status='acik'",
                      body.into, f"#{body.into} ile birleştirildi.", time.time(), tid, uid):
             raise HTTPException(409, "Ticket artık açık değil.")
-        t.run("UPDATE tickets SET message=substr(message||?,1,8000) WHERE id=? AND user_id=?", f"\n\n— #{tid} ile birleştirildi —\n{src['message']}", body.into, uid)
+        t.run("UPDATE messages SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
+        t.run("INSERT INTO messages(user_id,ticket_id,sender,author,text,ts) VALUES(?,?,?,?,?,?)", uid, body.into, "customer", "",
+              f"— #{tid} ile birleştirildi —\n{src['message']}"[:8000], src["created"])
+        t.run("UPDATE files SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
         t.run("UPDATE notes SET ticket_id=? WHERE ticket_id=? AND user_id=?", body.into, tid, uid)
     core.audit(uid, w["username"], "ticket.merge", f"#{tid} → #{body.into}")
     return _one(body.into, uid)
@@ -804,7 +856,9 @@ def delete_ticket(tid: int, w: dict = Depends(admin)):
     uid = w["org"]
     _one(tid, uid)
     core.audit(uid, w["username"], "ticket.delete", f"#{tid}")
-    db.run("DELETE FROM notes WHERE ticket_id=? AND user_id=?", tid, uid)
+    db.run("UPDATE tickets SET merged_into=-1 WHERE merged_into=? AND user_id=?", tid, uid)  # hedef silindi: numara yeniden kullanılabilir
+    for table in ("notes", "messages", "files"):
+        db.run(f"DELETE FROM {table} WHERE ticket_id=? AND user_id=?", tid, uid)
     db.run("UPDATE chats SET ticket_id=NULL WHERE ticket_id=? AND user_id=?", tid, uid)
     db.run("DELETE FROM tickets WHERE id=?", tid)
     return {"ok": True}
@@ -983,6 +1037,83 @@ def stats(uid: int = Depends(user)):
         "csat": {"avg": round(sum(r) / len(r), 2) if r else None, "count": len(r)},
         "alarms": [{"topic": k, "count": n} for k, n in recent.most_common() if n >= 3],
     }
+
+
+def _performance(rows, now):
+    """rows: ticket'lar (first: ilk cevap anı ya da None, met: SLA içinde mi)."""
+    answered = [t for t in rows if t["first"]]
+    judged = [t["met"] for t in answered] + [False for t in rows if not t["first"] and t["due"] < now]
+    hours = [(t["first"] - t["created"]) / 3600 for t in answered]
+    return {"answered": len(answered), "sla_rate": round(100 * sum(judged) / len(judged)) if judged else None,
+            "first_reply_hours": round(sum(hours) / len(hours), 1) if hours else None}
+
+
+@app.get("/api/performance")
+def performance(days: int = 30, tz: int = 0, w: dict = Depends(admin)):
+    """Son N günde açılan ticket'ların SLA uyumu, ilk cevap süresi, günlük sayıları ve ekip bazında dökümü.
+    tz: tarayıcının UTC'den farkı (dakika, doğu pozitif); günler buna göre bölünür."""
+    uid, now = w["org"], time.time()
+    days, shift = max(1, min(days, 90)), max(-840, min(tz, 840)) * 60
+    first_day = int((now + shift) // 86400) - days + 1
+    rows = db.query(TICKETS + " WHERE t.user_id=? AND t.merged_into IS NULL AND t.created>=?", uid, first_day * 86400 - shift)
+    series = [{"date": time.strftime("%Y-%m-%d", time.gmtime((first_day + i) * 86400)), "created": 0, "answered": 0} for i in range(days)]
+
+    def day(ts):
+        return min(days - 1, max(0, int((ts + shift) // 86400) - first_day))
+    for t in rows:  # eski kayıtlarda first_reply yok: çözülme anı kullanılır
+        t["first"] = t["first_reply"] or (t["resolved"] if t["status"] != "acik" else None)
+        t["met"] = bool(t["sla_met"]) if t["sla_met"] is not None else bool(t["first"] and t["first"] <= t["due"])
+        t["who"] = t["replied_by"] if t["first"] and t["replied_by"] else t["assignee_name"]
+        series[day(t["created"])]["created"] += 1
+        if t["first"]:
+            series[day(t["first"])]["answered"] += 1
+    agents = []
+    for name in sorted({n for t in rows for n in (t["who"], t["assignee_name"]) if n}):
+        own = [t for t in rows if t["who"] == name]  # cevap ölçüleri cevaplayana, açık iş sorumluya yazılır
+        ratings = [t["rating"] for t in own if t["rating"]]
+        agents.append({"name": name, **_performance(own, now), "open": sum(t["status"] == "acik" and t["assignee_name"] == name for t in rows),
+                       "csat": round(sum(ratings) / len(ratings), 1) if ratings else None})
+    return {"days": days, "created": len(rows), **_performance(rows, now), "series": series, "agents": agents}
+
+
+# ---------- yardım merkezi ----------
+class ArticleIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=8000)
+
+
+@app.get("/api/articles")
+def article_list(uid: int = Depends(user)):
+    return db.query("SELECT id, title, body FROM articles WHERE user_id=? ORDER BY title, id", uid)
+
+
+@app.post("/api/articles")
+def article_add(body: ArticleIn, w: dict = Depends(admin)):
+    uid = w["org"]
+    if db.query("SELECT COUNT(*) AS n FROM articles WHERE user_id=?", uid)[0]["n"] >= 100:
+        raise HTTPException(409, "En fazla 100 yardım makalesi eklenebilir.")
+    db.run("INSERT INTO articles(user_id,title,body) VALUES(?,?,?)", uid, body.title, body.body)
+    core.audit(uid, w["username"], "article.add", body.title)
+    return article_list(uid)
+
+
+@app.put("/api/articles/{aid}")
+def article_edit(aid: int, body: ArticleIn, w: dict = Depends(admin)):
+    uid = w["org"]
+    if not db.run("UPDATE articles SET title=?, body=? WHERE id=? AND user_id=?", body.title, body.body, aid, uid):
+        raise HTTPException(404, "Makale bulunamadı.")
+    core.audit(uid, w["username"], "article.edit", body.title)
+    return article_list(uid)
+
+
+@app.delete("/api/articles/{aid}")
+def article_delete(aid: int, w: dict = Depends(admin)):
+    uid = w["org"]
+    if not db.run("DELETE FROM articles WHERE id=? AND user_id=?", aid, uid):
+        raise HTTPException(404, "Makale bulunamadı.")
+    core.audit(uid, w["username"], "article.delete", str(aid))
+    return article_list(uid)
 
 
 @app.post("/api/report")

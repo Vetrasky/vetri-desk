@@ -53,7 +53,19 @@ Yönetim'de hazır cevaplar tanımlanır, temsilci ticket cevabına tek tıkla e
 Süresi dolan **açık** ticket için sistem dakikada bir kontrol eder ve her ticket için **bir kez**: `ticket.overdue` webhook'u gönderir, e-posta adresi olan tüm yöneticilere (SMTP tanımlıysa) özet e-posta yollar ve denetim kaydına yazar. Ticket yeniden açılır ya da SLA süresi değiştirilirse bildirim yeniden kurulur. Kapatmak için `SLA_WATCH=0`. Birden çok uygulama süreci çalıştırırsan da aynı ticket için tek bildirim gider (veritabanında atomik işaretlenir).
 
 ## Ticket birleştirme ve müşteri geçmişi
-Ticket detayında "Müşterinin diğer talepleri" aynı e-postadan gelen önceki talepleri listeler. "Birleştir" ile açık bir ticket başka bir açık ticket'a katılır: mesajı ve iç notları hedefe taşınır, kaynak "#N ile birleştirildi" notuyla kapanır (denetim kaydı: `ticket.merge`). Birleştirilen ticket puanlanamaz ve çözüm istatistiğine ayrıca sayılmaz.
+Ticket detayında "Müşterinin diğer talepleri" aynı e-postadan gelen önceki talepleri listeler. "Birleştir" ile açık bir ticket başka bir açık ticket'a katılır (farklı e-postalı iki müşterinin ticket'ları birleştirilemez): mesajı, yazışması, dosyaları ve iç notları hedefe taşınır, kaynak "#N ile birleştirildi" notuyla kapanır (denetim kaydı: `ticket.merge`). Birleştirilen ticket puanlanamaz ve çözüm istatistiğine ayrıca sayılmaz.
+
+## Ticket yazışması
+Ekibin cevabı ve müşterinin sonraki mesajları ticket'ta "Yazışma" altında sıralanır. Cevaplanan (kapatılmamış) talepte müşteri sohbette "destek ekibine yanıt yaz" düğmesini kullanır; e-postadan gelen ticket'ta `[#numara]` konulu yanıt yeterlidir. Ticket yeniden **Açık** olur, SLA süresi yeniden başlar ve listede "Yeni yanıt" görünür. Kapatılan talebe sohbetten yanıt yazılamaz (e-posta yanıtı yeniden açar). `/api/v1/tickets/{id}` yazışmayı `thread` alanında verir.
+
+## Dosya ekleri
+Müşteri sohbette 📎 ile, e-postada ek olarak PNG, JPG, WEBP ya da PDF gönderir (en çok 5 MB; sohbet başına 10, e-posta başına 5). Tür, dosyanın içeriğinden denetlenir; dosyaları yalnızca ekip indirebilir. Dosyalar veritabanında tutulur: yedeğe girer ama yedekleri büyütür. İşletme başına toplam alan `FILES_MAX_MB` (500); ticket'a dönüşmemiş sohbetlerin dosyaları 24 saat sonra silinir ve en çok 50 MB yer tutar. Virüs taraması yapılmaz: indirilen dosyayı açmadan önce bilgisayarındaki antivirüse güven.
+
+## Performans raporu
+Dashboard'da yöneticilere: son 7/14/30 günde açılan ticket'ların SLA uyumu (ilk cevap süresine göre; süresi geçmiş cevapsızlar "uyulmadı" sayılır), ortalama ilk cevap süresi, günlük açılan/cevaplanan grafiği ve kişi bazında döküm. Birleştirilenler sayılmaz.
+
+## Yardım merkezi
+Yönetim'de yazdığın makaleler (en çok 100) müşteri ekranında "Sık sorulan sorular" altında **herkese açık** görünür ve sohbet asistanı cevaplarını bunlara da dayandırır. İç bilgi yazma.
 
 ## Mobil uygulama (PWA) ve tema
 Panel ve müşteri ekranı telefonda "Ana ekrana ekle / Uygulamayı yükle" ile uygulama gibi açılır (HTTPS gerekir; `localhost` hariç). Service worker yalnızca derlenmiş statik dosyaları önbelleğe alır, `/api/` hiçbir zaman önbelleğe alınmaz: çevrimdışıyken panel açılır ama veri gelmez. Başlıktaki ☀/☾ düğmesi açık/koyu temayı değiştirir; varsayılan cihazın ayarıdır, seçim tarayıcıda saklanır.
