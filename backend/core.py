@@ -152,7 +152,7 @@ def analyze_ticket(message, uid, email="", from_customer=False):
     sources = [rules[i - 1] for i in dict.fromkeys(a.sources) if 1 <= i <= len(rules)]
     return {"title": a.title, "summary": a.summary, "category": a.category, "urgency": a.urgency,
             "sentiment": a.sentiment, "topic": a.topic.strip(), "draft": a.draft, "confidence": a.confidence,
-            "needs_human": int(a.confidence < 60 or not sources), "missing": json.dumps([m.strip()[:80] for m in a.missing[:5] if m.strip()], ensure_ascii=False), "sources": json.dumps(sources, ensure_ascii=False),
+            "needs_human": int(a.confidence < 60 or not sources), "missing": json.dumps([m.strip()[:80] for m in a.eksik_bilgi[:5] if m.strip()], ensure_ascii=False), "sources": json.dumps(sources, ensure_ascii=False),
             "action": valid_action(a.action, orders)}
 
 

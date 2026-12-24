@@ -1732,7 +1732,7 @@ def test_email_reply_needs_a_customer_address(monkeypatch):
 
 def test_missing_info_is_stored(monkeypatch):
     c = client("ali")
-    fake(monkeypatch, missing=["Sipariş numarası", " ", "Ürün fotoğrafı"])
+    fake(monkeypatch, eksik_bilgi=["Sipariş numarası", " ", "Ürün fotoğrafı"])
     assert new(c)["missing"] == ["Sipariş numarası", "Ürün fotoğrafı"]
     fake(monkeypatch)
     assert new(c)["missing"] == []
